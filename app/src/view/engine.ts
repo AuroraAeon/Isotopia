@@ -7,7 +7,6 @@ import {
   PARTICLE_BUDGET_CPU,
   PARTICLE_BUDGET_GPU,
   captureFlightSnapshot,
-  computeTransitionSchedule,
   createParticleSeeds,
   permuteParticleField,
   sampleKnotField,
@@ -43,6 +42,9 @@ function geometry(vertices:Float32Array, normals:Float32Array, indices:Uint32Arr
 const clamp=(v:number,min:number,max:number)=>Math.min(max,Math.max(min,v))
 const home=()=>new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(new Vector3(4,-7,3.6),new Vector3(),new Vector3(0,0,1)))
 const v2=(e:PointerEvent)=>new Vector2(e.clientX,e.clientY)
+function lookFieldKey(look:Look){
+  return`${look.front}|${look.back}|${look.edge}|${look.ground}|${Number(look.surface)}|${Number(look.boundary)}|${Number(look.wire)}|${Number(look.twoSided)}|${Number(look.colors)}`
+}
 function cloneField(src:ParticleField):ParticleField{
   return{
     count:src.count,
@@ -94,6 +96,10 @@ export class Viewer {
   private toMid=new Vector3()
   private fromRadius=2
   private toRadius=2
+  private fromPan=new Vector2()
+  private toPan=new Vector2()
+  private fromZoom=1
+  private toZoom=1
   private look=initialLook
   private ride=still
   private angle=0
@@ -131,13 +137,12 @@ export class Viewer {
   private phase:TransitionPhase='idle'
   private reason:TransitionReason='none'
   private activeProfile:TransitionProfile=transitionProfileFor('none')
-  private morphDissolveAlpha=0
+  private dissolveProgress=0
+  private flightTime=0
+  private settleProgress=0
   private seq=0
   private pendingSeq=false
-  private phaseTime=0
-  private settleElapsed=0
-  private handoffAlpha=1
-  private handoffParticleAlpha=0
+  private cachedField:{model:Geometry;key:string;field:ParticleField}|null=null
   private seeds:Float32Array=createParticleSeeds(PARTICLE_BUDGET_GPU)
   private fromField?:ParticleField
   private toField?:ParticleField
@@ -171,6 +176,7 @@ export class Viewer {
     document.addEventListener('visibilitychange',this.visibility,{signal})
     host.addEventListener('pointerdown',e=>{
       if(this.ride.on||this.touched.size>=2)return
+      this.fitInterp=false
       e.preventDefault();host.focus({preventScroll:true});host.setPointerCapture(e.pointerId)
       this.touched.set(e.pointerId,v2(e));host.dataset.drag='true'
     },{signal})
@@ -179,6 +185,7 @@ export class Viewer {
     for(const which of ['pointerup','lostpointercapture','pointercancel'] as const)host.addEventListener(which,end,{signal})
     host.addEventListener('wheel',e=>{
       if(e.ctrlKey&&e.deltaMode!==0||this.ride.on)return
+      this.fitInterp=false
       e.preventDefault();const d=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?400:1)
       this.scale(Math.exp(clamp(-d*.0016,-.7,.7)));this.fast()
     },{signal,passive:false})
@@ -193,9 +200,39 @@ export class Viewer {
   private prefersReducedMotion(){
     return typeof window!=='undefined'&&typeof window.matchMedia==='function'&&window.matchMedia('(prefers-reduced-motion: reduce)').matches
   }
-  private smoothstep(u:number){
+  private smootherstep(u:number){
     const x=clamp(u,0,1)
-    return x*x*(3-2*x)
+    return x*x*x*(x*(x*6-15)+10)
+  }
+  private startClockIfIdle(){
+    if(!this.frame)this.last=performance.now()
+  }
+  private sampleOrCachedField(model:Geometry):ParticleField{
+    const key=lookFieldKey(this.look)
+    if(this.cachedField&&this.cachedField.model===model&&this.cachedField.key===key){
+      return cloneField(this.cachedField.field)
+    }
+    const sampled=sampleKnotField(model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+    this.cachedField={model,key,field:cloneField(sampled)}
+    return sampled
+  }
+  private updateFitInterp(flightSpan:number){
+    if(!this.fitInterp)return
+    const frac=flightSpan>1e-6?clamp(this.flightTime/flightSpan,0,1):1
+    const e=this.smootherstep(frac)
+    this.mid.lerpVectors(this.fromMid,this.toMid,e)
+    this.radius=this.fromRadius+(this.toRadius-this.fromRadius)*e
+    this.pan.lerpVectors(this.fromPan,this.toPan,e)
+    const lz0=Math.log(Math.max(this.fromZoom,1e-4))
+    const lz1=Math.log(Math.max(this.toZoom,1e-4))
+    this.zoom=Math.exp(lz0+(lz1-lz0)*e)
+    if(frac>=1){
+      this.mid.copy(this.toMid)
+      this.radius=this.toRadius
+      this.pan.copy(this.toPan)
+      this.zoom=this.toZoom
+      this.fitInterp=false
+    }
   }
   private transitionTiming():TransitionTiming{
     return{
@@ -286,7 +323,7 @@ export class Viewer {
     this.gpuQuery=null;this.gpuQueryPending=false;this.timerExt=null
     this.skin.geometry.dispose();this.link.geometry.dispose();this.highlight.geometry.dispose()
     this.skin.material.dispose();this.link.material.dispose();this.wire.material.dispose();this.highlight.material.dispose()
-    this.gpu?.dispose();this.gpu?.forceContextLoss();this.host.replaceChildren()
+    this.gpu?.dispose();this.gpu?.forceContextLoss();this.cachedField=null;this.host.replaceChildren()
   }
   private fallback(){
     this.cpu=true
@@ -326,6 +363,7 @@ export class Viewer {
     this.touched.set(e.pointerId,end);this.fast()
   }
   action(cmd:ViewAction){
+    this.fitInterp=false
     if(cmd==='fit'||cmd==='reset'){this.pan.set(0,0);this.zoom=1;if(cmd==='reset')this.rotation.copy(home())}
     else if(cmd==='in'||cmd==='out')this.scale(cmd==='in'?1.2:1/1.2)
     else if(cmd==='left'||cmd==='turn'||cmd==='up'||cmd==='down')this.rotate(cmd==='left'?-.18:cmd==='turn'?.18:0,cmd==='up'?-.18:cmd==='down'?.18:0)
@@ -338,133 +376,92 @@ export class Viewer {
   }
   private currentMeshAlpha():number{
     if(this.phase==='idle')return 1
-    const p=this.activeProfile
-    if(this.phase==='dissolving'){
-      const u=p.dissolveSeconds>1e-6?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
-      return this.handoffAlpha*(1-this.smoothstep(u))
-    }
-    if(this.phase==='morphing'){
-      if(!this.pendingModel)return 0
-      const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
-      const u=sch.dissolveTail>1e-6?clamp(this.phaseTime/sch.dissolveTail,0,1):1
-      return this.handoffAlpha*(1-this.smoothstep(u))
-    }
-    const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
-    const u=sch.settleSeconds>1e-6?clamp(this.settleElapsed/sch.settleSeconds,0,1):1
-    return this.smoothstep(u)
+    if(this.phase==='dissolving')return 1-this.smootherstep((this.dissolveProgress-.08)/.92)
+    if(this.phase==='morphing')return this.pendingModel?1-this.smootherstep((this.dissolveProgress-.08)/.92):0
+    return this.smootherstep(this.settleProgress/.9)
   }
   private currentParticleAlpha():number{
     if(this.phase==='idle')return 0
-    const p=this.activeProfile
-    if(this.phase==='dissolving'){
-      const u=p.dissolveSeconds>1e-6?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
-      const fadeIn=this.smoothstep(u/.7)
-      return this.handoffParticleAlpha+(1-this.handoffParticleAlpha)*fadeIn
-    }
-    if(this.phase==='morphing'){
-      if(!this.pendingModel)return 1
-      const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
-      const u=sch.dissolveTail>1e-6?clamp(this.phaseTime/sch.dissolveTail,0,1):1
-      const fadeIn=this.smoothstep(u/.75)
-      return this.handoffParticleAlpha+(1-this.handoffParticleAlpha)*fadeIn
-    }
-    const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
-    const u=sch.settleSeconds>1e-6?clamp(this.settleElapsed/sch.settleSeconds,0,1):1
-    return 1-this.smoothstep((u-.18)/.82)
+    if(this.phase==='dissolving'||this.phase==='morphing')return this.smootherstep(this.dissolveProgress/.15)
+    return 1-this.smootherstep((this.settleProgress-.85)/.15)
   }
   private currentFlightParams():FlightParams{
     const p=this.activeProfile
     const invScale=1/Math.max(this.radius,.5)
     if(this.phase==='dissolving'){
-      const u=p.dissolveSeconds>1e-6?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
-      const breath=u<1?this.smoothstep(u):.88+.12*Math.cos((this.phaseTime-p.dissolveSeconds)*3)
-      return{t:0,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:breath}
+      return{t:0,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:0,dissolve:this.dissolveProgress,settle:0}
     }
-    const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
-    const flightT=Math.max(0,this.phaseTime-sch.flightDelay)
-    let scatter=0
-    if(this.phase==='morphing'&&sch.dissolveTail>1e-6){
-      if(this.phaseTime<sch.flightDelay&&sch.flightDelay>1e-6){
-        scatter=.42*this.smoothstep(this.phaseTime/sch.flightDelay)
-      }else{
-        const release=Math.max(.08,sch.dissolveTail-sch.flightDelay)
-        scatter=.42*(1-this.smoothstep((this.phaseTime-sch.flightDelay)/release))
-      }
+    if(this.phase==='morphing'){
+      return{t:this.flightTime,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:0,dissolve:this.dissolveProgress,settle:0}
     }
-    return{t:flightT,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:scatter}
+    return{t:this.flightTime,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:0,dissolve:1,settle:this.settleProgress}
   }
   beginTransition(reason:TransitionReason){
     if(reason==='none'||!this.model||!this.transitionsAllowed())return
-    const curMeshAlpha=this.currentMeshAlpha()
-    const curParticleAlpha=this.currentParticleAlpha()
     if(this.phase==='idle'){
-      this.fromField=sampleKnotField(this.model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+      this.fromField=this.sampleOrCachedField(this.model)
       this.toField=cloneField(this.fromField)
+      this.dissolveProgress=0
+      this.flightTime=0
+      this.settleProgress=0
       this.pendingModel=undefined
-    }else{
-      if(this.pendingModel){
-        if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
-        this.pendingModel=undefined
-      }
+    }else if(this.phase!=='dissolving'){
       if(this.fromField&&this.toField){
         captureFlightSnapshot(this.fromField,this.toField,this.seeds,this.currentFlightParams(),this.fromField)
         this.toField=cloneField(this.fromField)
       }else{
-        this.fromField=sampleKnotField(this.model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+        this.fromField=this.sampleOrCachedField(this.model)
         this.toField=cloneField(this.fromField)
       }
+      if(this.phase==='settling'){
+        this.dissolveProgress=clamp(1-this.settleProgress*.9,.08,1)
+        this.pendingModel=undefined
+      }else if(this.pendingModel){
+        if(this.dissolveProgress>=1&&this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
+        this.pendingModel=undefined
+      }
+      this.flightTime=0
+      this.settleProgress=0
     }
-    this.handoffAlpha=curMeshAlpha
-    this.handoffParticleAlpha=curParticleAlpha
-    this.morphDissolveAlpha=0
     this.activeProfile=transitionProfileFor(reason,this.transitionTiming())
-    this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
-    this.pass?.setFields(this.fromField,this.toField)
+    this.cpuPicks=selectStratifiedIndices(this.toField!,this.seeds,PARTICLE_BUDGET_CPU)
+    this.pass?.setFields(this.fromField!,this.toField!)
     this.phase='dissolving'
     this.reason=reason
-    this.phaseTime=0
-    this.settleElapsed=0
     this.seq++
     this.pendingSeq=true
     this.syncDataset()
-    this.last=0
+    this.startClockIfIdle()
     this.invalidate()
   }
   previewTransition(){
     if(!this.model||!this.transitionsAllowed())return
     const targetModel=this.pendingModel??this.model
-    const nextTo=sampleKnotField(targetModel,this.look,PARTICLE_BUDGET_GPU,this.seeds)
-    const curMeshAlpha=this.currentMeshAlpha()
-    const curParticleAlpha=this.currentParticleAlpha()
+    const nextTo=this.sampleOrCachedField(targetModel)
     if(this.phase==='idle'||!this.fromField||!this.toField){
       this.fromField=permuteParticleField(nextTo)
+      this.dissolveProgress=0
+      this.pendingModel=targetModel
     }else{
       captureFlightSnapshot(this.fromField,this.toField,this.seeds,this.currentFlightParams(),this.fromField)
+      if(this.phase==='settling'){
+        this.dissolveProgress=clamp(1-this.settleProgress*.9,.08,1)
+      }
+      this.pendingModel=this.dissolveProgress<1?targetModel:undefined
     }
     this.toField=nextTo
-    this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
-    if(curMeshAlpha>.001){
-      this.pendingModel=targetModel
-      this.handoffAlpha=curMeshAlpha
-      this.handoffParticleAlpha=curParticleAlpha
-      this.morphDissolveAlpha=curMeshAlpha
-    }else{
-      this.pendingModel=undefined
-      this.handoffAlpha=0
-      this.handoffParticleAlpha=curParticleAlpha
-      this.morphDissolveAlpha=0
-    }
+    this.flightTime=0
+    this.settleProgress=0
     this.fitInterp=false
+    this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
     this.activeProfile=transitionProfileFor('knot-switch',this.transitionTiming())
     this.pass?.setFields(this.fromField,this.toField)
     this.phase='morphing'
     this.reason='knot-switch'
-    this.phaseTime=0
-    this.settleElapsed=0
     this.seq++
     this.pendingSeq=false
     this.syncDataset()
-    this.last=0
+    this.startClockIfIdle()
     this.invalidate()
   }
   cancelTransition(){
@@ -476,14 +473,16 @@ export class Viewer {
     if(this.fitInterp){
       this.mid.copy(this.toMid)
       this.radius=this.toRadius
+      this.pan.copy(this.toPan)
+      this.zoom=this.toZoom
       this.fitInterp=false
     }
     this.phase='idle'
     this.reason='none'
     this.activeProfile=transitionProfileFor('none')
-    this.morphDissolveAlpha=0
-    this.phaseTime=0
-    this.settleElapsed=0
+    this.dissolveProgress=0
+    this.flightTime=0
+    this.settleProgress=0
     this.pendingSeq=false
     this.syncDataset()
     this.invalidate()
@@ -500,7 +499,7 @@ export class Viewer {
       if(this.phase==='idle'||!allow){
         if(this.phase!=='idle'){
           this.phase='idle';this.reason='none';this.activeProfile=transitionProfileFor('none')
-          this.morphDissolveAlpha=0;this.phaseTime=0;this.settleElapsed=0
+          this.dissolveProgress=0;this.flightTime=0;this.settleProgress=0
           this.pendingSeq=false;this.pendingModel=undefined;this.fitInterp=false
           this.syncDataset()
         }
@@ -510,7 +509,7 @@ export class Viewer {
         this.invalidate()
         return
       }
-      this.toField=sampleKnotField(model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+      this.toField=this.sampleOrCachedField(model)
       this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
       if(this.fromField)this.pass?.setFields(this.fromField,this.toField)
       if(this.pendingModel!==undefined){
@@ -519,68 +518,80 @@ export class Viewer {
         this.bindAndApplyModel(model)
       }
       if(fit){
-        if(this.fitInterp){this.toMid.copy(nextMid);this.toRadius=nextRadius}
-        else{this.mid.copy(nextMid);this.radius=nextRadius}
-        this.action('fit')
+        if(this.fitInterp){this.toMid.copy(nextMid);this.toRadius=nextRadius;this.toPan.set(0,0);this.toZoom=1}
+        else{this.mid.copy(nextMid);this.radius=nextRadius;this.action('fit')}
       }else if(!this.fitInterp){
         this.mid.copy(nextMid);this.radius=nextRadius
+      }else{
+        this.toMid.copy(nextMid);this.toRadius=nextRadius
       }
       this.invalidate()
       return
     }
 
-    const nextTo=sampleKnotField(model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
-    if(this.phase==='idle'||!this.fromField||!this.toField){
+    const nextTo=this.sampleOrCachedField(model)
+    if(this.phase==='dissolving'){
+      if(!this.fromField)this.fromField=this.model?this.sampleOrCachedField(this.model):cloneField(nextTo)
+      this.toField=nextTo
+      if(this.dissolveProgress<1){
+        this.pendingModel=model
+      }else{
+        this.pendingModel=undefined
+        this.bindAndApplyModel(model)
+      }
+    }else if(this.phase==='idle'||!this.fromField||!this.toField){
       this.fromField=this.model
-        ?sampleKnotField(this.model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+        ?this.sampleOrCachedField(this.model)
         :cloneField(nextTo)
+      this.toField=nextTo
+      this.dissolveProgress=this.model?0:1
+      if(this.model){
+        this.pendingModel=model
+      }else{
+        this.pendingModel=undefined
+        this.bindAndApplyModel(model)
+      }
     }else{
       captureFlightSnapshot(this.fromField,this.toField,this.seeds,this.currentFlightParams(),this.fromField)
+      this.toField=nextTo
+      if(this.pendingModel){
+        this.pendingModel=model
+      }else if(this.phase==='settling'&&this.settleProgress>.001){
+        this.pendingModel=model
+        this.dissolveProgress=clamp(1-this.settleProgress*.9,.08,1)
+      }else{
+        this.pendingModel=undefined
+        this.bindAndApplyModel(model)
+        this.dissolveProgress=1
+      }
     }
-    this.toField=nextTo
+
+    this.flightTime=0
+    this.settleProgress=0
     this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
 
-    const curMeshAlpha=this.currentMeshAlpha()
-    const curParticleAlpha=this.currentParticleAlpha()
-
-    if(this.pendingModel){
-      if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
-      this.pendingModel=undefined
-    }
-    if(this.model&&curMeshAlpha>.001){
-      this.pendingModel=model
-      this.handoffAlpha=curMeshAlpha
-      this.handoffParticleAlpha=curParticleAlpha
-      this.morphDissolveAlpha=curMeshAlpha
-    }else{
-      this.pendingModel=undefined
-      this.handoffAlpha=0
-      this.handoffParticleAlpha=curParticleAlpha
-      this.morphDissolveAlpha=0
-      this.bindAndApplyModel(model)
-    }
-
+    this.fromMid.copy(this.mid);this.fromRadius=this.radius
+    this.fromPan.copy(this.pan);this.fromZoom=this.zoom
+    this.toMid.copy(nextMid);this.toRadius=nextRadius
     if(fit){
-      this.fromMid.copy(this.mid);this.fromRadius=this.radius
-      this.toMid.copy(nextMid);this.toRadius=nextRadius
-      this.pan.set(0,0);this.zoom=1
-      this.fitInterp=Boolean(this.model)
-      if(!this.fitInterp){this.mid.copy(nextMid);this.radius=nextRadius}
+      this.toPan.set(0,0);this.toZoom=1
     }else{
-      this.fitInterp=false
+      this.toPan.copy(this.pan);this.toZoom=this.zoom
+    }
+    this.fitInterp=Boolean(this.model)
+    if(!this.fitInterp){
       this.mid.copy(nextMid);this.radius=nextRadius
+      this.pan.copy(this.toPan);this.zoom=this.toZoom
     }
 
     this.activeProfile=transitionProfileFor(reason,this.transitionTiming())
     this.pass?.setFields(this.fromField,this.toField)
     this.phase='morphing'
     this.reason=reason
-    this.phaseTime=0
-    this.settleElapsed=0
     if(!this.pendingSeq)this.seq++
     this.pendingSeq=false
     this.syncDataset()
-    this.last=0
+    this.startClockIfIdle()
     this.invalidate()
   }
   select(k:number){
@@ -615,6 +626,7 @@ export class Viewer {
       look.dissolveSpeed!==prev.dissolveSpeed||
       look.flightSpeed!==prev.flightSpeed||
       look.settleSpeed!==prev.settleSpeed
+    if(fieldVisualChanged)this.cachedField=null
     this.look=look
     if(!newMesh&&this.phase!=='idle'){
       if(!look.transitions){
@@ -622,23 +634,10 @@ export class Viewer {
       }else if(timingChanged){
         const oldP=this.activeProfile
         const newP=transitionProfileFor(this.reason,this.transitionTiming())
-        if(this.phase==='dissolving'){
-          if(oldP.dissolveSeconds>1e-6&&newP.dissolveSeconds>1e-6){
-            this.phaseTime=this.phaseTime*(newP.dissolveSeconds/oldP.dissolveSeconds)
-          }
-        }else if(this.phase==='morphing'){
-          const oldSch=computeTransitionSchedule(oldP,this.morphDissolveAlpha)
-          const newSch=computeTransitionSchedule(newP,this.morphDissolveAlpha)
-          if(oldSch.settleStart>1e-6&&newSch.settleStart>1e-6){
-            this.phaseTime=clamp(this.phaseTime/oldSch.settleStart,0,1)*newSch.settleStart
-          }
-        }else if(this.phase==='settling'){
-          const newSch=computeTransitionSchedule(newP,this.morphDissolveAlpha)
-          if(oldP.settleSeconds>1e-6&&newP.settleSeconds>1e-6){
-            const frac=clamp(this.settleElapsed/oldP.settleSeconds,0,1)
-            this.settleElapsed=frac*newP.settleSeconds
-            this.phaseTime=newSch.settleStart+this.settleElapsed
-          }
+        const oldFlightSpan=oldP.staggerSeconds+oldP.flightSeconds*1.18
+        const newFlightSpan=newP.staggerSeconds+newP.flightSeconds*1.18
+        if(oldFlightSpan>1e-6&&newFlightSpan>1e-6){
+          this.flightTime=this.flightTime*(newFlightSpan/oldFlightSpan)
         }
         this.activeProfile=newP
       }
@@ -646,7 +645,7 @@ export class Viewer {
     if(!newMesh&&this.phase!=='idle'&&fieldVisualChanged){
       const targetModel=this.pendingModel??this.model
       if(targetModel&&this.fromField){
-        this.toField=sampleKnotField(targetModel,look,PARTICLE_BUDGET_GPU,this.seeds)
+        this.toField=this.sampleOrCachedField(targetModel)
         this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
         this.pass?.setFields(this.fromField,this.toField)
       }
@@ -754,6 +753,8 @@ export class Viewer {
       const swapped=Boolean(this.pendingModel&&this.pendingModel!==this.model)
       const savedMid=this.mid.clone()
       const savedRadius=this.radius
+      const savedPan=this.pan.clone()
+      const savedZoom=this.zoom
       const savedBand=this.band
       try{
         if(swapped&&exportTarget){
@@ -763,6 +764,8 @@ export class Viewer {
         if(this.fitInterp){
           this.mid.copy(this.toMid)
           this.radius=this.toRadius
+          this.pan.copy(this.toPan)
+          this.zoom=this.toZoom
         }
         const cam=this.camera(width,height)
         if(this.width!==width||this.height!==height){
@@ -784,6 +787,8 @@ export class Viewer {
         }
         this.mid.copy(savedMid)
         this.radius=savedRadius
+        this.pan.copy(savedPan)
+        this.zoom=savedZoom
       }
       return
     }
@@ -864,52 +869,46 @@ export class Viewer {
     if(this.phase==='idle')return
     const p=this.activeProfile
     if(this.phase==='dissolving'){
-      this.phaseTime+=dt
+      this.dissolveProgress=p.dissolveSeconds>1e-6?Math.min(1,this.dissolveProgress+dt/p.dissolveSeconds):1
       return
     }
-    const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
+    const flightSpan=p.staggerSeconds+p.flightSeconds*1.18
     if(this.phase==='morphing'){
-      this.phaseTime+=dt
-      if(this.pendingModel&&this.phaseTime>=sch.dissolveTail){
+      this.dissolveProgress=p.meshFadeOutSeconds>1e-6?Math.min(1,this.dissolveProgress+dt/p.meshFadeOutSeconds):1
+      if(this.pendingModel&&this.dissolveProgress>=1){
         if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
         this.pendingModel=undefined
       }
-      if(this.fitInterp){
-        const frac=sch.flightSpan>1e-6?clamp((this.phaseTime-sch.flightDelay)/sch.flightSpan,0,1):1
-        const e=frac*frac*frac*(frac*(frac*6-15)+10)
-        this.mid.lerpVectors(this.fromMid,this.toMid,e)
-        this.radius=this.fromRadius+(this.toRadius-this.fromRadius)*e
+      if(this.dissolveProgress>=.78){
+        this.flightTime+=dt
       }
-      if(this.phaseTime>=sch.settleStart){
-        if(this.pendingModel){
-          if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
-          this.pendingModel=undefined
-        }
+      this.updateFitInterp(flightSpan)
+      const settleOverlap=Math.min(p.settleSeconds*.25,flightSpan*.18,.16)
+      if(this.dissolveProgress>=1&&this.flightTime>=Math.max(0,flightSpan-settleOverlap)){
         this.phase='settling'
-        this.settleElapsed=this.phaseTime-sch.settleStart
+        this.settleProgress=0
         this.syncDataset()
       }
       return
     }
     if(this.phase==='settling'){
-      this.phaseTime+=dt
-      this.settleElapsed+=dt
-      if(this.fitInterp){
-        const frac=sch.flightSpan>1e-6?clamp((this.phaseTime-sch.flightDelay)/sch.flightSpan,0,1):1
-        const e=frac*frac*frac*(frac*(frac*6-15)+10)
-        this.mid.lerpVectors(this.fromMid,this.toMid,e)
-        this.radius=this.fromRadius+(this.toRadius-this.fromRadius)*e
-        if(frac>=1){this.mid.copy(this.toMid);this.radius=this.toRadius;this.fitInterp=false}
-      }
-      const u=sch.settleSeconds>1e-6?clamp(this.settleElapsed/sch.settleSeconds,0,1):1
-      if(u>=1){
-        if(this.fitInterp){this.mid.copy(this.toMid);this.radius=this.toRadius;this.fitInterp=false}
+      this.flightTime+=dt
+      this.updateFitInterp(flightSpan)
+      this.settleProgress=p.settleSeconds>1e-6?Math.min(1,this.settleProgress+dt/p.settleSeconds):1
+      if(this.settleProgress>=1){
+        if(this.fitInterp){
+          this.mid.copy(this.toMid)
+          this.radius=this.toRadius
+          this.pan.copy(this.toPan)
+          this.zoom=this.toZoom
+          this.fitInterp=false
+        }
         this.phase='idle'
         this.reason='none'
         this.activeProfile=transitionProfileFor('none')
-        this.morphDissolveAlpha=0
-        this.phaseTime=0
-        this.settleElapsed=0
+        this.dissolveProgress=0
+        this.flightTime=0
+        this.settleProgress=0
         this.pendingSeq=false
         this.syncDataset()
       }

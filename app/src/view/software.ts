@@ -1,6 +1,6 @@
 import {Matrix4, type Camera} from 'three'
 import type {Geometry} from '../mesh/buffers.ts'
-import {evalParticleFlight, isLightGround, type FlightParams, type ParticleField} from './particles.ts'
+import {evalParticleFlight, evalParticleVisibility, isLightGround, type FlightParams, type ParticleField} from './particles.ts'
 import {tint,type Look} from './style.ts'
 
 const vp=new Matrix4()
@@ -285,8 +285,10 @@ export function softwareParticles(
  for(let k=0;k<picks.length;k++){
    const idx=picks[k]
    if(idx>=count)continue
+   const vis=evalParticleVisibility(from.delay[idx]??0,to.delay[idx]??0,flight.dissolve??1,flight.settle??0)
+   if(vis<=.002)continue
    evalParticleFlight(from.pos,from.col,to.pos,to.col,to.delay,seeds,idx,flight,flightOut)
-   const px=flightOut[0],py=flightOut[1],pz=flightOut[2],pw=flightOut[3]
+   const px=flightOut[0],py=flightOut[1],pz=flightOut[2],pw=flightOut[3]*(.45+.55*vis)
    const vz=mv2*px+mv6*py+mv10*pz+mv14
    const viewDepth=-vz
    if(!(viewDepth>.05))continue
@@ -312,7 +314,7 @@ export function softwareParticles(
    const size=Math.min(14,Math.max(1,sharpRaw+blur))
    const sharpClamped=Math.min(14,Math.max(.25,sharpRaw))
    const energy=Math.min(1,(sharpClamped*sharpClamped)/(size*size))
-   const alpha=Math.min(1,flightOut[7]*.95*energy*nearFade*fogFade)
+   const alpha=Math.min(1,flightOut[7]*.95*energy*nearFade*fogFade)*vis
    if(alpha<.015)continue
    stamp(data,w,h,sx,sy,size,flightOut,alpha,light)
  }

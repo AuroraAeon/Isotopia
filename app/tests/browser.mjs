@@ -289,12 +289,22 @@ try {
   assert.equal(await transGroup.locator('label.slider', { hasText: 'Dissolve' }).locator('output').innerText(), '1×')
   assert.equal(await transGroup.locator('label.slider', { hasText: 'Flight' }).locator('output').innerText(), '1×')
   assert.equal(await transGroup.locator('label.slider', { hasText: 'Solidify' }).locator('output').innerText(), '1×')
+  // Zoom in, slow dissolve (0.25x), switch knot -> camera smoothly interpolates back to 100% with zero GL/console errors
+  await dissolveInput.fill('-2')
+  await page.getByRole('button', { name: 'Zoom in' }).click()
+  await page.getByRole('button', { name: 'Zoom in' }).click()
+  assert.notEqual(await page.locator('.zoom button').nth(1).innerText(), '100%')
   await page.locator('#tab0').click()
   await verifyTransitionCycle(
     page,
     () => page.locator('.examples button[title="AbAb"]').click(),
-    { expectedReason: 'knot-switch', expectedMetrics: ['3', '4', '1', '1'] },
+    { expectedReason: 'knot-switch', expectedMetrics: ['3', '4', '1', '1'], timeout: 20000 },
   )
+  await page.waitForFunction(() => document.querySelectorAll('.zoom button')[1]?.textContent === '100%', undefined, { timeout: 5000 })
+
+  await page.locator('#tab2').click()
+  await resetTransBtn.click()
+  await page.locator('#tab0').click()
 
   // 1c. R2 (Knot Switch): Examples preset button + 249-knot Library modal
   await verifyTransitionCycle(

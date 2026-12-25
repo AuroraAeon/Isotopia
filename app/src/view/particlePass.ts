@@ -44,6 +44,7 @@ attribute vec4 aFrom;
 attribute vec4 aFromCol;
 attribute vec4 aTo;
 attribute vec4 aToCol;
+attribute float aFromDelay;
 attribute float aDelay;
 attribute vec4 aSeed;
 
@@ -53,6 +54,8 @@ uniform float uStaggerSeconds;
 uniform float uSwirl;
 uniform float uInvScale;
 uniform float uDissolveScatter;
+uniform float uDissolve;
+uniform float uSettle;
 uniform float uIsOrtho;
 uniform float uProjScale;
 uniform float uFocus;
@@ -92,7 +95,13 @@ void main() {
     float breathAmp = (uDissolveScatter * 0.12 * (0.55 + 0.9 * aSeed.z)) / uInvScale;
     p.xyz += drift * (swirlAmp + breathAmp);
   }
-  c.a *= 1.0 + mid * 0.35;
+  float dWave = clamp((uDissolve - aFromDelay * 0.52) / 0.48, 0.0, 1.0);
+  float born = dWave * dWave * dWave * (dWave * (dWave * 6.0 - 15.0) + 10.0);
+  float sWave = clamp((uSettle - 0.10 - aDelay * 0.45) / 0.45, 0.0, 1.0);
+  float vanish = sWave * sWave * sWave * (sWave * (sWave * 6.0 - 15.0) + 10.0);
+  float vis = born * (1.0 - vanish);
+  p.w *= mix(0.45, 1.0, vis);
+  c.a *= (1.0 + mid * 0.35) * vis;
 
   vec4 viewPos = modelViewMatrix * vec4(p.xyz, 1.0);
   gl_Position = projectionMatrix * viewPos;
@@ -118,7 +127,7 @@ void main() {
   float shown = max(px, uMinPx);
   c.a *= (sharp * sharp) / max(shown * shown, 1e-6) * fogFade * nearFade;
 
-  if (c.a < 0.0004 || -viewPos.z <= 0.02) {
+  if (vis <= 0.002 || c.a < 0.0004 || -viewPos.z <= 0.02) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     gl_PointSize = 0.0;
   } else {
@@ -232,11 +241,26 @@ const SCENE_FADE_FS = `
 precision highp float;
 uniform sampler2D uTex;
 uniform float uMeshAlpha;
+uniform vec2 uPx;
 varying vec2 vUv;
 
 void main() {
+  if (uMeshAlpha <= 0.0) {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
   vec4 tex = texture2D(uTex, vUv);
-  if (tex.a <= 1e-5 || uMeshAlpha <= 0.0) {
+  float blurPx = 1.25 * pow(clamp(1.0 - uMeshAlpha, 0.0, 1.0), 1.6);
+  if (blurPx > 0.02) {
+    vec2 o = uPx * blurPx;
+    vec4 soft = tex * 4.0 +
+      texture2D(uTex, vUv + o) +
+      texture2D(uTex, vUv - o) +
+      texture2D(uTex, vUv + vec2(o.x, -o.y)) +
+      texture2D(uTex, vUv + vec2(-o.x, o.y));
+    tex = soft * 0.125;
+  }
+  if (tex.a <= 1e-5) {
     gl_FragColor = vec4(0.0);
     return;
   }
@@ -263,6 +287,7 @@ function createTarget(
   height: number,
   type: TextureDataType,
   depthBuffer: boolean,
+  samples = 0,
 ): WebGLRenderTarget {
   const options: RenderTargetOptions = {
     type,
@@ -274,6 +299,7 @@ function createTarget(
     depthBuffer,
     stencilBuffer: false,
     generateMipmaps: false,
+    samples,
   }
   return new WebGLRenderTarget(width, height, options)
 }
@@ -281,6 +307,8 @@ function createTarget(
 export class ParticlePass {
   private seeds: Float32Array
   private canHalfFloat = false
+  private canColorBufferFloat = false
+  private maxSamples = 0
   private count = 0
   private lastFrom: ParticleField | null = null
   private lastTo: ParticleField | null = null
@@ -313,6 +341,9 @@ export class ParticlePass {
 
   private initResources(renderer: WebGLRenderer): void {
     this.canHalfFloat = probeHalfFloat(renderer)
+    const gl = renderer.getContext() as WebGL2RenderingContext | null
+    this.canColorBufferFloat = Boolean(gl && !gl.isContextLost() && gl.getExtension('EXT_color_buffer_float'))
+    this.maxSamples = gl && !gl.isContextLost() ? Math.min(4, Number(gl.getParameter(gl.MAX_SAMPLES)) || 0) : 0
 
     this.pointsGeometry = new BufferGeometry()
     this.pointsGeometry.setDrawRange(0, 0)
@@ -327,6 +358,8 @@ export class ParticlePass {
         uSwirl: { value: 0 },
         uInvScale: { value: 1 },
         uDissolveScatter: { value: 0 },
+        uDissolve: { value: 1 },
+        uSettle: { value: 0 },
         uIsOrtho: { value: 0 },
         uProjScale: { value: 1 },
         uFocus: { value: 5 },
@@ -428,6 +461,7 @@ export class ParticlePass {
       uniforms: {
         uTex: { value: null },
         uMeshAlpha: { value: 1 },
+        uPx: { value: [0, 0] },
       },
       blending: CustomBlending,
       blendSrc: OneFactor,
@@ -491,6 +525,7 @@ export class ParticlePass {
     this.setFloatAttr('aFromCol', from.col, 4, n)
     this.setFloatAttr('aTo', to.pos, 4, n)
     this.setFloatAttr('aToCol', to.col, 4, n)
+    this.setFloatAttr('aFromDelay', from.delay, 1, n)
     this.setFloatAttr('aDelay', to.delay, 1, n)
     this.setFloatAttr('aSeed', this.seeds, 4, n)
     this.pointsGeometry.setDrawRange(0, n)
@@ -525,7 +560,13 @@ export class ParticlePass {
       this.sceneTarget.dispose()
       this.sceneTarget = null
     }
-    this.sceneTarget = createTarget(w, h, this.targetType(), true)
+    this.sceneTarget = createTarget(
+      w,
+      h,
+      this.canColorBufferFloat ? HalfFloatType : UnsignedByteType,
+      true,
+      this.maxSamples,
+    )
     return this.sceneTarget
   }
 
@@ -555,6 +596,7 @@ export class ParticlePass {
 
       this.sceneFadeMaterial.uniforms.uTex.value = target.texture
       this.sceneFadeMaterial.uniforms.uMeshAlpha.value = Math.max(0, Math.min(1, meshAlpha))
+      this.sceneFadeMaterial.uniforms.uPx.value = [1 / target.width, 1 / target.height]
       this.quadMesh.material = this.sceneFadeMaterial
       renderer.render(this.quadScene, this.quadCamera)
     } finally {
@@ -594,6 +636,8 @@ export class ParticlePass {
       du.uSwirl.value = args.flight.swirl
       du.uInvScale.value = invScale
       du.uDissolveScatter.value = args.flight.dissolveScatter ?? 0
+      du.uDissolve.value = args.flight.dissolve ?? 1
+      du.uSettle.value = args.flight.settle ?? 0
       du.uIsOrtho.value = isOrtho ? 1 : 0
       du.uProjScale.value = projScale
       du.uFocus.value = args.focusDistance

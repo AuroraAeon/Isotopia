@@ -16,6 +16,7 @@ import {
   computeTransitionSchedule,
   createParticleSeeds,
   evalParticleFlight,
+  evalParticleVisibility,
   exponentFromSpeed,
   hexRgb,
   isLightGround,
@@ -685,4 +686,45 @@ test('transition speed helpers: clamping, log2 monotonicity, profile scaling, sc
   const sortKeys = (f) =>
     Array.from({ length: f.count }, (_, i) => `${f.pos[i * 4].toFixed(5)},${f.pos[i * 4 + 1].toFixed(5)},${f.pos[i * 4 + 2].toFixed(5)},${f.col[i * 4].toFixed(5)}`).sort()
   assert.deepEqual(sortKeys(perm), sortKeys(src))
+})
+
+test('evalParticleVisibility: exact endpoints, spatial delay ordering, and monotonicity', () => {
+  for (const fd of [0, 0.25, 0.5, 1]) {
+    for (const td of [0, 0.25, 0.5, 1]) {
+      assert.equal(evalParticleVisibility(fd, td, 0, 0), 0, `dissolve=0 -> 0 for fd=${fd}, td=${td}`)
+      assert.ok(Math.abs(evalParticleVisibility(fd, td, 1, 0) - 1) < 1e-9, `dissolve=1,settle=0 -> 1 for fd=${fd}, td=${td}`)
+      assert.ok(Math.abs(evalParticleVisibility(fd, td, 1, 1)) < 1e-9, `settle=1 -> 0 for fd=${fd}, td=${td}`)
+    }
+  }
+
+  // Spatial ordering: inner/low-delay particles crystallize before outer/high-delay particles
+  const midDissolve = 0.45
+  assert.ok(
+    evalParticleVisibility(0, 0, midDissolve, 0) > evalParticleVisibility(1, 0, midDissolve, 0),
+    'fromDelay=0 appears before fromDelay=1 during dissolve',
+  )
+  assert.equal(evalParticleVisibility(1, 0, midDissolve, 0), 0, 'fromDelay=1 waits until dissolve > 0.52')
+
+  // Solidify ordering: low-delay target particles vanish before high-delay target particles
+  const midSettle = 0.5
+  assert.ok(
+    evalParticleVisibility(0, 0, 1, midSettle) < evalParticleVisibility(0, 1, 1, midSettle),
+    'toDelay=0 solidifies/vanishes before toDelay=1 during settle',
+  )
+
+  // Monotonic non-decreasing in dissolve [0..1] and non-increasing in settle [0..1]
+  for (const dVal of [0, 0.5, 1]) {
+    let prev = -1
+    for (let i = 0; i <= 50; i++) {
+      const v = evalParticleVisibility(dVal, 0, i / 50, 0)
+      assert.ok(v >= prev - 1e-12 && v >= 0 && v <= 1, `non-monotonic dissolve at ${i / 50}: ${v} < ${prev}`)
+      prev = v
+    }
+    prev = 2
+    for (let i = 0; i <= 50; i++) {
+      const v = evalParticleVisibility(0, dVal, 1, i / 50)
+      assert.ok(v <= prev + 1e-12 && v >= 0 && v <= 1, `non-monotonic settle at ${i / 50}: ${v} > ${prev}`)
+      prev = v
+    }
+  }
 })

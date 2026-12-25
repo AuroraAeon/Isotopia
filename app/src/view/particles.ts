@@ -56,6 +56,8 @@ export type FlightParams = {
   swirl: number
   invScale: number
   dissolveScatter?: number
+  dissolve?: number
+  settle?: number
 }
 
 const clamp = (v: number, lo = 0, hi = 1): number => (v < lo ? lo : v > hi ? hi : v)
@@ -123,7 +125,7 @@ export function computeTransitionSchedule(profile: TransitionProfile, handoffAlp
   const alpha = clamp(Number.isFinite(handoffAlpha) ? handoffAlpha : 0, 0, 1)
   const dissolveTail = Math.max(0, profile.meshFadeOutSeconds * alpha)
   const flightSpan = Math.max(0, profile.staggerSeconds + profile.flightSeconds * 1.18)
-  const flightDelay = dissolveTail * 0.65
+  const flightDelay = dissolveTail * 0.78
   const settleOverlap = Math.min(profile.settleSeconds * 0.25, flightSpan * 0.18, 0.16)
   const settleStart = Math.max(dissolveTail, flightDelay + Math.max(0, flightSpan - settleOverlap))
   const settleSeconds = Math.max(0, profile.settleSeconds)
@@ -600,6 +602,21 @@ export function sampleKnotField(
     delay: delayOut,
     boundingRadius: rawRadius,
   }
+}
+
+export function evalParticleVisibility(
+  fromDelay: number,
+  toDelay: number,
+  dissolve = 1,
+  settle = 0,
+): number {
+  const fd = clamp(Number.isFinite(fromDelay) ? fromDelay : 0, 0, 1)
+  const td = clamp(Number.isFinite(toDelay) ? toDelay : 0, 0, 1)
+  const d = clamp(((Number.isFinite(dissolve) ? dissolve : 1) - fd * 0.52) / 0.48, 0, 1)
+  const born = d * d * d * (d * (d * 6 - 15) + 10)
+  const s = clamp(((Number.isFinite(settle) ? settle : 0) - 0.1 - td * 0.45) / 0.45, 0, 1)
+  const vanish = s * s * s * (s * (s * 6 - 15) + 10)
+  return born * (1 - vanish)
 }
 
 export function evalParticleFlight(
