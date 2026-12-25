@@ -7,6 +7,8 @@ import {
 import { parse, BraidError, code, type Braid } from './math/braid.ts'
 import type { Invariants } from './math/invariants.ts'
 import { Viewer } from './view/engine.ts'
+import type { TransitionReason } from './view/particles.ts'
+import type { Geometry } from './mesh/buffers.ts'
 import { defaults, type Shape } from './mesh/model.ts'
 import { initialLook, still, type Ride, type Look, type RenderMetrics, type ViewAction } from './view/style.ts'
 import { useJob, type Built } from './ui/jobs.ts'
@@ -103,7 +105,8 @@ export default function App() {
   const side = useRef<HTMLDivElement>(null)
   const braidInput = useRef<HTMLInputElement>(null)
   const [full, setFull] = useState(false)
-  const first = useRef('')
+  const committedSpecRef = useRef<{ word: string; reduced: boolean; model: Geometry } | null>(null)
+  const pendingReasonRef = useRef<TransitionReason>('none')
   const noteTimer = useRef(0)
 
   const { b, error } = useMemo(() => inspect(raw), [raw])
@@ -146,7 +149,8 @@ export default function App() {
     change({ look }, Object.keys(p).join(','))
   }
 
-  const load = (word: string, typing = false) => {
+  const load = (word: string, typing = false, reason: TransitionReason = 'braid-edit') => {
+    if (reason !== 'none') pendingReasonRef.current = reason
     change({ raw: word, reduced: false, shape: typing ? s : { ...s, smooth: defaults.smooth, refine: defaults.refine } }, typing ? 'edit' : '')
     if (typing) setInteractedBraid(true)
     ride(still)
@@ -157,10 +161,30 @@ export default function App() {
   function move(back: boolean) {
     const from = back ? prev : next
     if (!from.length) return
+    const target = from.at(-1)!
+    const prevB = b
+    const nextB = inspect(target.raw).b
+    const prevWord = prevB?.word ?? ''
+    const nextWord = nextB?.word ?? ''
+    const prevEntryId = prevB ? entryOf(prevB)?.id : undefined
+    const nextEntryId = nextB ? entryOf(nextB)?.id : undefined
+    const prevStrands = prevB?.n
+    const nextStrands = nextB?.n
+    let reason: TransitionReason = 'none'
+    if (prevWord !== nextWord) {
+      if (prevEntryId !== nextEntryId || prevStrands !== nextStrands || Boolean((prevB && entryOf(prevB)) || (nextB && entryOf(nextB)))) {
+        reason = 'knot-switch'
+      } else {
+        reason = 'braid-edit'
+      }
+    } else if (reduced !== target.reduced) {
+      reason = 'reduction-toggle'
+    }
+    pendingReasonRef.current = reason
     ;(back ? future : past)(v => [...v, doc])
     ;(back ? past : future)(from.slice(0, -1))
     last.current.key = ''
-    write(from.at(-1)!)
+    write(target)
     ride(still)
     select(-1)
   }
@@ -204,16 +228,69 @@ export default function App() {
         fail,
       )
     } catch (err) { fail(String(err)) }
-    return () => { ref.current?.dispose(); ref.current = null }
+    return () => { ref.current?.dispose(); ref.current = null; committedSpecRef.current = null }
   }, [mounted])
 
   useLayoutEffect(() => {
-    if (!job.result || !b) return
-    try {
-      ref.current?.setModel(job.result.g, first.current !== b.word)
-      first.current = b.word
-    } catch (err) { fail(String(err)) }
-  }, [job.result, b, mounted])
+    const viewer = ref.current
+    if (!viewer) return
+    const committed = committedSpecRef.current
+
+    // 1. Initial mount
+    if (committed === null) {
+      if (job.result && b) {
+        try {
+          viewer.setModel(job.result.g, true, 'none')
+          committedSpecRef.current = { word: b.word, reduced, model: job.result.g }
+        } catch (err) { fail(String(err)) }
+        pendingReasonRef.current = 'none'
+      }
+      return
+    }
+
+    // 2. Invalid input or worker error
+    if (!b || job.error) {
+      viewer.cancelTransition()
+      pendingReasonRef.current = 'none'
+      return
+    }
+
+    // 3. Synchronous cache hit / rapid revert to committed mesh
+    if (job.result && job.result.g === committed.model) {
+      viewer.cancelTransition()
+      pendingReasonRef.current = 'none'
+      return
+    }
+
+    // 4. Valid new build ready
+    if (job.result && job.result.g !== committed.model) {
+      const sameSpec = b.word === committed.word && reduced === committed.reduced
+      const resolvedReason: TransitionReason = sameSpec
+        ? 'none'
+        : pendingReasonRef.current !== 'none'
+          ? pendingReasonRef.current
+          : b.word === committed.word
+            ? 'reduction-toggle'
+            : 'braid-edit'
+      const fit = committed.word !== b.word
+      try {
+        viewer.setModel(job.result.g, fit, resolvedReason)
+        committedSpecRef.current = { word: b.word, reduced, model: job.result.g }
+      } catch (err) { fail(String(err)) }
+      pendingReasonRef.current = 'none'
+      return
+    }
+
+    // 5. Pending worker build
+    if (!job.result && (b.word !== committed.word || reduced !== committed.reduced)) {
+      const reason: TransitionReason = pendingReasonRef.current !== 'none'
+        ? pendingReasonRef.current
+        : b.word === committed.word
+          ? 'reduction-toggle'
+          : 'braid-edit'
+      viewer.beginTransition(reason)
+    }
+  }, [b, b?.word, reduced, job.result, job.error, mounted])
 
   useLayoutEffect(() => { ref.current?.setLook(l) }, [l, mounted])
   useLayoutEffect(() => { ref.current?.select(band) }, [band, mounted])
@@ -278,8 +355,8 @@ export default function App() {
     try {
       if (f.size > 262144) throw Error('File exceeds 256 KiB.')
       const text = await f.text()
-      if (/\.txt$/i.test(f.name)) { parse(text); load(text) }
-      else { const v = readProject(text); change(v); ride(still); open(null) }
+      if (/\.txt$/i.test(f.name)) { parse(text); load(text, false, 'knot-switch') }
+      else { const v = readProject(text); pendingReasonRef.current = 'knot-switch'; change(v); ride(still); open(null) }
       action('reset'); goTab(0)
     } catch (e) {
       note(t('Could not open file. ', '文件读取失败。') + String(e))
@@ -308,7 +385,7 @@ export default function App() {
 
   const flip = (i: number) => {
     if (!b || reduced || b.bands[i]?.j !== b.bands[i]?.i + 1) return
-    load(code(b.bands.map((v, k) => k === i ? { ...v, twist: -v.twist } : v), b.n), true)
+    load(code(b.bands.map((v, k) => k === i ? { ...v, twist: -v.twist } : v), b.n), true, 'braid-edit')
   }
   const browse = () => open('library')
   const toggleFull = async () => {
@@ -507,13 +584,13 @@ export default function App() {
                       autoCapitalize="off"
                       autoComplete="off"
                       autoCorrect="off"
-                      onChange={e => load(e.target.value, true)}
+                      onChange={e => load(e.target.value, true, 'braid-edit')}
                       onBlur={() => setBlurredBraid(true)}
                       aria-invalid={error ? 'true' : undefined}
                       aria-describedby={error ? 'braid-error' : undefined}
                       placeholder={t('Empty · unknot', '空辫 · 平凡结')}
                     />
-                    <Icon label={t('Mirror', '镜像')} disabled={!b?.bands.length} onClick={() => b && load(code(b.bands.map(a => ({ ...a, twist: -a.twist })), b.n))}>
+                    <Icon label={t('Mirror', '镜像')} disabled={!b?.bands.length} onClick={() => b && load(code(b.bands.map(a => ({ ...a, twist: -a.twist })), b.n), false, 'braid-edit')}>
                       <UnfoldHorizontal />
                     </Icon>
                     <Icon label={t('Copy word', '复制辫词')} onClick={async () => {
@@ -527,8 +604,8 @@ export default function App() {
                     <div className="braid-error">
                       <span id="braid-error" className="braid-error-msg">{error}</span>
                       <div className="braid-error-actions">
-                        <button type="button" className="text" onClick={() => load('AbAb')}>{t('Load figure eight', '载入八字结')}</button>
-                        <button type="button" className="text" onClick={() => load('')}>{t('Clear', '清空')}</button>
+                        <button type="button" className="text" onClick={() => load('AbAb', false, 'knot-switch')}>{t('Load figure eight', '载入八字结')}</button>
+                        <button type="button" className="text" onClick={() => load('', false, 'knot-switch')}>{t('Clear', '清空')}</button>
                       </div>
                     </div>
                   )}
@@ -551,7 +628,7 @@ export default function App() {
                         type="button"
                         key={p.label}
                         aria-pressed={p.word === b?.word}
-                        onClick={() => load(p.word)}
+                        onClick={() => load(p.word, false, 'knot-switch')}
                         title={p.word || t('Unknot', '平凡结')}
                       >
                         {t(knotId(p.label), translations[labels[i]] ?? knotId(p.label))}
@@ -561,22 +638,22 @@ export default function App() {
                 </Group>
                 <Group title={t('Construction', '曲面构造')} side={<button type="button" className="text" onClick={() => goTab(3)}>{t('Details', '数学详情')} ↗</button>}>
                   <div className="seg">
-                    <button type="button" aria-pressed={!reduced} onClick={() => change({ reduced: false })}>{t('Original', '原始辫词')}</button>
-                    <button type="button" aria-pressed={reduced} disabled={!b?.generators} onClick={() => change({ reduced: true })}>{t('Fewer bands', '约化扭带')}</button>
+                    <button type="button" aria-pressed={!reduced} onClick={() => { if (reduced) pendingReasonRef.current = 'reduction-toggle'; change({ reduced: false }) }}>{t('Original', '原始辫词')}</button>
+                    <button type="button" aria-pressed={reduced} disabled={!b?.generators} onClick={() => { if (!reduced) pendingReasonRef.current = 'reduction-toggle'; change({ reduced: true }) }}>{t('Fewer bands', '约化扭带')}</button>
                   </div>
                   {entry && g && g.genus !== entry.genus && <p>{t('Table genus', '表列结属')} {entry.genus} · {t('Surface genus', '当前曲面属')} {g.genus}</p>}
                   {built?.alt && g && <p>{b?.bands.length} → {built.alt.bands.length} {t('bands', '条带')} · g(Σ) = {g.genus}</p>}
                 </Group>
                 <details className="torus">
                   <summary>{t('Torus knot or link', '环面结与链环')} T(p, q)</summary>
-                  <Torus t={t} load={word => load(word)} />
+                  <Torus t={t} load={word => load(word, false, 'knot-switch')} />
                 </details>
               </>
             )}
             {tab === 1 && <ShapePanel s={s} set={setShape} g={g} t={t} />}
             {tab === 2 && <Display l={l} set={setLook} t={t} cpu={engine === 'CPU'} />}
             {tab === 3 && (b
-              ? <MathPanel b={b} t={t} inv={inv.result} problem={inv.error} retry={inv.retry} reduced={reduced} change={() => change({ reduced: !reduced })} built={built} fileName={fileName} />
+              ? <MathPanel b={b} t={t} inv={inv.result} problem={inv.error} retry={inv.retry} reduced={reduced} change={() => { pendingReasonRef.current = 'reduction-toggle'; change({ reduced: !reduced }) }} built={built} fileName={fileName} />
               : <button type="button" className="outline" onClick={() => goTab(0)}>{t('Edit braid', '编辑辫词')}</button>)}
             {tab === 4 && <RidePanel t={t} r={r} set={startRide} g={g} />}
           </div>
@@ -599,7 +676,7 @@ export default function App() {
           wide={overlay === 'library'}
         >
           {overlay === 'library' ? (
-            <Library load={word => load(word)} t={t} active={b?.word ?? ''} />
+            <Library load={word => load(word, false, 'knot-switch')} t={t} active={b?.word ?? ''} />
           ) : overlay === 'export' ? (
             <Output t={t} save={save} available={previewReady} busy={busy} hasMoves={Boolean(reduced && built?.alt)} />
           ) : (

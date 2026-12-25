@@ -1,17 +1,36 @@
 import {Matrix4, type Camera} from 'three'
 import type {Geometry} from '../mesh/buffers.ts'
+import {evalParticleFlight, isLightGround, type FlightParams, type ParticleField} from './particles.ts'
 import {tint,type Look} from './style.ts'
 
 const vp=new Matrix4()
 let depthCache=new Float32Array(0)
 let screenCache=new Float32Array(0)
+let particleCanvas:HTMLCanvasElement|null=null
+let particleCtx:CanvasRenderingContext2D|null=null
+let particleSheet:ImageData|null=null
+const flightOut=new Float32Array(8)
 
 function parseColor(hex:string){return parseInt(hex.slice(1),16)||0}
+function smoothstep(edge0:number,edge1:number,x:number){
+ const t=Math.min(1,Math.max(0,(x-edge0)/(edge1-edge0)))
+ return t*t*(3-2*t)
+}
 
 /** Depth-tested software fallback. Same mesh and view, per-face lighting. */
-export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,style:Look,band:number){
+export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,style:Look,band:number,meshAlpha=1){
  const {width:w,height:h}=ctx.canvas
  if(w<=0||h<=0)return
+ const alpha=Number.isFinite(meshAlpha)?Math.min(1,Math.max(0,meshAlpha)):1
+ if(alpha<=.001){
+   if(typeof ctx.clearRect==='function')ctx.clearRect(0,0,w,h)
+   return
+ }
+ const alphaByte=alpha>=.999?255:Math.round(255*alpha)
+ if(alphaByte<=0){
+   if(typeof ctx.clearRect==='function')ctx.clearRect(0,0,w,h)
+   return
+ }
  const img=ctx.createImageData(w,h),pixels=img.data
  const pixelCount=w*h
  const depth=pixelCount<=2_000_000
@@ -136,7 +155,7 @@ export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,s
              const p4=idx*4
              if(line){pixels[p4]=red*.35;pixels[p4+1]=green*.35;pixels[p4+2]=blue*.35}
              else{pixels[p4]=red;pixels[p4+1]=green;pixels[p4+2]=blue}
-             pixels[p4+3]=255
+             pixels[p4+3]=alphaByte
            }else if(entered)break
          }
        }else{
@@ -146,7 +165,7 @@ export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,s
              if(z<-1||z>depth[idx])continue
              depth[idx]=z
              const p4=idx*4
-             pixels[p4]=red;pixels[p4+1]=green;pixels[p4+2]=blue;pixels[p4+3]=255
+             pixels[p4]=red;pixels[p4+1]=green;pixels[p4+2]=blue;pixels[p4+3]=alphaByte
            }else if(entered)break
          }
        }
@@ -157,4 +176,156 @@ export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,s
  if(style.surface||style.wire)draw(false)
  if(style.boundary)draw(true)
  ctx.putImageData(img,0,0)
+}
+
+function ensureParticleSurface(w:number,h:number){
+ if(typeof document==='undefined')return null
+ if(!particleCanvas)particleCanvas=document.createElement('canvas')
+ if(particleCanvas.width!==w||particleCanvas.height!==h){
+   particleCanvas.width=w
+   particleCanvas.height=h
+   particleCtx=null
+   particleSheet=null
+ }
+ if(!particleCtx)particleCtx=particleCanvas.getContext('2d')
+ if(!particleCtx)return null
+ if(!particleSheet||particleSheet.width!==w||particleSheet.height!==h){
+   particleSheet=particleCtx.createImageData(w,h)
+ }
+ return{canvas:particleCanvas,pCtx:particleCtx,sheet:particleSheet}
+}
+
+function stamp(
+ data:Uint8ClampedArray,
+ width:number,
+ height:number,
+ x:number,
+ y:number,
+ size:number,
+ c:Float32Array,
+ alpha:number,
+ light:boolean,
+){
+ const r=size*.5
+ const round=size>=4
+ const red=c[4]*255,green=c[5]*255,blue=c[6]*255
+ const left=Math.max(0,Math.floor(x-r))
+ const right=Math.min(width-1,Math.ceil(x+r)-1)
+ const top=Math.max(0,Math.floor(y-r))
+ const bottom=Math.min(height-1,Math.ceil(y+r)-1)
+ if(left>right||top>bottom)return
+ for(let py=top;py<=bottom;py++){
+   const dy=py+.5-y
+   const tall=round?1:Math.min(y+r,py+1)-Math.max(y-r,py)
+   for(let px=left;px<=right;px++){
+     const dx=px+.5-x
+     const cover=round
+       ?Math.min(1,r+.5-Math.sqrt(dx*dx+dy*dy))
+       :tall*(Math.min(x+r,px+1)-Math.max(x-r,px))
+     const add=alpha*cover
+     if(add<=0)continue
+     const j=(py*width+px)*4
+     const kept=(data[j+3]/255)*(light?1-add:1)
+     const sum=Math.min(1,kept+add)
+     data[j]=(data[j]*kept+red*add)/sum
+     data[j+1]=(data[j+1]*kept+green*add)/sum
+     data[j+2]=(data[j+2]*kept+blue*add)/sum
+     data[j+3]=sum*255
+   }
+ }
+}
+
+/** CPU fallback dot-matrix particle transition rasterizer (composited cleanly over mesh). */
+export function softwareParticles(
+ ctx:CanvasRenderingContext2D,
+ from:ParticleField,
+ to:ParticleField,
+ seeds:Float32Array,
+ picks:Uint32Array,
+ flight:FlightParams,
+ particleAlpha:number,
+ camera:Camera,
+ look:Look,
+ focusDistance:number,
+){
+ const {width:w,height:h}=ctx.canvas
+ if(w<=0||h<=0||picks.length===0)return
+ const pAlpha=Number.isFinite(particleAlpha)?Math.min(1,Math.max(0,particleAlpha)):0
+ if(pAlpha<=.001)return
+ const count=Math.min(from.count,to.count,Math.floor(from.pos.length/4),Math.floor(to.pos.length/4))
+ if(count<=0)return
+
+ const surface=ensureParticleSurface(w,h)
+ if(!surface)return
+ const {canvas,pCtx,sheet}=surface
+ const data=sheet.data
+ data.fill(0)
+
+ vp.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse)
+ const e=vp.elements
+ const e0=e[0],e1=e[1],e3=e[3]
+ const e4=e[4],e5=e[5],e7=e[7]
+ const e8=e[8],e9=e[9],e11=e[11]
+ const e12=e[12],e13=e[13],e15=e[15]
+
+ const mv=camera.matrixWorldInverse.elements
+ const mv2=mv[2],mv6=mv[6],mv10=mv[10],mv14=mv[14]
+
+ const pm=camera.projectionMatrix.elements
+ const isOrtho=Math.abs(pm[15]-1)<1e-4||Boolean((camera as {isOrthographicCamera?:boolean}).isOrthographicCamera)
+ const projScale=h*.5*Math.abs(pm[5])
+
+ const hw=w*.5,hh=h*.5
+ const light=isLightGround(look.ground)
+ const stride=Math.max(1,count/Math.max(1,picks.length))
+ const grow=Math.sqrt(stride)
+ const invScale=Number.isFinite(flight.invScale)&&flight.invScale>0?flight.invScale:1
+ const focus=Number.isFinite(focusDistance)&&focusDistance>0?focusDistance:1
+
+ for(let k=0;k<picks.length;k++){
+   const idx=picks[k]
+   if(idx>=count)continue
+   evalParticleFlight(from.pos,from.col,to.pos,to.col,to.delay,seeds,idx,flight,flightOut)
+   const px=flightOut[0],py=flightOut[1],pz=flightOut[2],pw=flightOut[3]
+   const vz=mv2*px+mv6*py+mv10*pz+mv14
+   const viewDepth=-vz
+   if(!(viewDepth>.05))continue
+   const cw=e3*px+e7*py+e11*pz+e15
+   if(!(cw>1e-6))continue
+   const invW=1/cw
+   const sx=((e0*px+e4*py+e8*pz+e12)*invW+1)*hw
+   const sy=(1-(e1*px+e5*py+e9*pz+e13)*invW)*hh
+   if(!Number.isFinite(sx+sy)||sx<-16||sx>w+16||sy<-16||sy>h+16)continue
+
+   const scaledDepth=viewDepth*invScale
+   const sharpRaw=(isOrtho?pw*projScale:(pw*projScale)/viewDepth)*grow
+   let blur=0
+   let nearFade=1
+   let fogFade=1
+   if(isOrtho){
+     fogFade=Math.exp(-Math.max(0,(viewDepth-focus)*invScale)*.06)
+   }else{
+     blur=Math.min(6,(Math.abs(viewDepth-focus)*invScale/Math.max(scaledDepth,.05))*.01*projScale)
+     nearFade=smoothstep(.04,.3,scaledDepth)
+     fogFade=Math.exp(-Math.max(0,scaledDepth-.4)*.06)
+   }
+   const size=Math.min(14,Math.max(1,sharpRaw+blur))
+   const sharpClamped=Math.min(14,Math.max(.25,sharpRaw))
+   const energy=Math.min(1,(sharpClamped*sharpClamped)/(size*size))
+   const alpha=Math.min(1,flightOut[7]*.95*energy*nearFade*fogFade)
+   if(alpha<.015)continue
+   stamp(data,w,h,sx,sy,size,flightOut,alpha,light)
+ }
+
+ if(pAlpha<.999){
+   for(let k=3;k<data.length;k+=4){
+     if(data[k]!==0)data[k]=Math.round(data[k]*pAlpha)
+   }
+ }
+ pCtx.putImageData(sheet,0,0)
+ ctx.save()
+ ctx.globalAlpha=1
+ ctx.globalCompositeOperation='source-over'
+ ctx.drawImage(canvas,0,0)
+ ctx.restore()
 }

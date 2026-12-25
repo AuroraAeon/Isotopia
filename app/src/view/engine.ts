@@ -2,7 +2,27 @@ import {BufferGeometry,BufferAttribute,CatmullRomCurve3,Color,DoubleSide,Mesh,Me
 import type {Geometry} from '../mesh/buffers.ts'
 import {initialLook,still,tint,type Look,type RenderMetrics,type Ride,type ViewAction} from './style.ts'
 import {apply,material,recreate} from './material.ts'
-import {software} from './software.ts'
+import {software,softwareParticles} from './software.ts'
+import {
+  PARTICLE_BUDGET_CPU,
+  PARTICLE_BUDGET_GPU,
+  captureFlightSnapshot,
+  createParticleSeeds,
+  sampleKnotField,
+  selectStratifiedIndices,
+  transitionProfileFor,
+  type FlightParams,
+  type ParticleField,
+  type TransitionPhase,
+  type TransitionReason,
+} from './particles.ts'
+import {ParticlePass} from './particlePass.ts'
+
+export type TransitionStatus = {
+  phase: TransitionPhase
+  reason: TransitionReason
+  seq: number
+}
 
 interface TimerQueryExt{
   readonly TIME_ELAPSED_EXT:number
@@ -19,13 +39,40 @@ function geometry(vertices:Float32Array, normals:Float32Array, indices:Uint32Arr
 const clamp=(v:number,min:number,max:number)=>Math.min(max,Math.max(min,v))
 const home=()=>new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(new Vector3(4,-7,3.6),new Vector3(),new Vector3(0,0,1)))
 const v2=(e:PointerEvent)=>new Vector2(e.clientX,e.clientY)
+function cloneField(src:ParticleField):ParticleField{
+  return{
+    count:src.count,
+    pos:new Float32Array(src.pos),
+    col:new Float32Array(src.col),
+    delay:new Float32Array(src.delay),
+    boundingRadius:src.boundingRadius,
+  }
+}
+function modelBounds(model:Geometry){
+  const mid=new Vector3((model.min[0]+model.max[0])*.5,(model.min[1]+model.max[1])*.5,(model.min[2]+model.max[2])*.5)
+  const withRadius=model as Geometry & {boundingRadius?:number}
+  let br=withRadius.boundingRadius
+  if(typeof br!=='number'||!Number.isFinite(br)){
+    const positions=model.positions,mx=mid.x,my=mid.y,mz=mid.z
+    let sq=0
+    for(let i=0;i<positions.length;i+=3){
+      const dx=positions[i]-mx,dy=positions[i+1]-my,dz=positions[i+2]-mz
+      const d2=dx*dx+dy*dy+dz*dz
+      if(d2>sq)sq=d2
+    }
+    br=Math.sqrt(sq)
+  }
+  return{mid,radius:br+model.radius*1.4}
+}
 export class Viewer {
   private host:HTMLElement
   private canvas=document.createElement('canvas')
   private soft=document.createElement('canvas')
   private gpu?:WebGLRenderer
+  private pass:ParticlePass|null=null
   private cpu=false
   private model?:Geometry
+  private pendingModel?:Geometry
   private scene=new Scene()
   private skin=new Mesh(new BufferGeometry(),material())
   private link=new Mesh(new BufferGeometry(),material(true))
@@ -38,6 +85,11 @@ export class Viewer {
   private zoom=1
   private mid=new Vector3()
   private radius=2
+  private fitInterp=false
+  private fromMid=new Vector3()
+  private toMid=new Vector3()
+  private fromRadius=2
+  private toRadius=2
   private look=initialLook
   private ride=still
   private angle=0
@@ -72,6 +124,20 @@ export class Viewer {
   private lastDpr=1
   private lastDrawCalls=0
   private lastTriangles=0
+  private phase:TransitionPhase='idle'
+  private reason:TransitionReason='none'
+  private seq=0
+  private pendingSeq=false
+  private phaseTime=0
+  private settleElapsed=0
+  private handoffAlpha=1
+  private handoffParticleAlpha=0
+  private seeds:Float32Array=createParticleSeeds(PARTICLE_BUDGET_GPU)
+  private fromField?:ParticleField
+  private toField?:ParticleField
+  private cpuPicks:Uint32Array=new Uint32Array(0)
+  private readonly bufSize=new Vector2()
+  private readonly tmpColor=new Color()
   private report:(os:string,zoom:number,metrics?:RenderMetrics)=>void
   private error:(msg:string)=>void
   constructor(host:HTMLElement,report:(os:string,zoom:number,metrics?:RenderMetrics)=>void,error:(msg:string)=>void){
@@ -79,10 +145,12 @@ export class Viewer {
     const signal=this.abort.signal
     this.cpu=!this.createRenderer()
     host.replaceChildren(this.cpu?this.soft:this.canvas)
+    this.syncDataset()
     this.canvas.addEventListener('webglcontextlost',e=>{
       e.preventDefault()
       this.contextLostCount++
       this.gpuQuery=null;this.gpuQueryPending=false;this.timerExt=null;this.lastGpuMs=null
+      this.pass?.dispose();this.pass=null
       this.fallback()
     },{signal})
     this.canvas.addEventListener('webglcontextrestored',()=>{
@@ -116,6 +184,17 @@ export class Viewer {
     },{signal})
     this.visibility()
   }
+  private prefersReducedMotion(){
+    return typeof window!=='undefined'&&typeof window.matchMedia==='function'&&window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  }
+  private syncDataset(){
+    this.host.dataset.transitionState=this.phase
+    this.host.dataset.transitionReason=this.reason
+    this.host.dataset.transitionSeq=String(this.seq)
+  }
+  getTransitionState():TransitionStatus{
+    return{phase:this.phase,reason:this.reason,seq:this.seq}
+  }
   private createRenderer(){
     try{
       const context=this.canvas.getContext('webgl2',{antialias:true,alpha:true,preserveDrawingBuffer:false,powerPreference:'high-performance'})
@@ -123,10 +202,11 @@ export class Viewer {
         this.gpu=new WebGLRenderer({canvas:this.canvas,context,alpha:true,antialias:true})
         this.timerExt=context.getExtension('EXT_disjoint_timer_query_webgl2') as TimerQueryExt|null
         this.gpuQuery=null;this.gpuQueryPending=false;this.lastGpuMs=null
+        this.pass=new ParticlePass(this.gpu,this.seeds)
         return true
       }
-    }catch{this.gpu=undefined}
-    this.gpu=undefined;this.timerExt=null;this.gpuQuery=null;this.gpuQueryPending=false;this.lastGpuMs=null
+    }catch{this.gpu=undefined;this.pass?.dispose();this.pass=null}
+    this.gpu=undefined;this.pass?.dispose();this.pass=null;this.timerExt=null;this.gpuQuery=null;this.gpuQueryPending=false;this.lastGpuMs=null
     return false
   }
   private bindModelGeometry(model:Geometry){
@@ -150,7 +230,13 @@ export class Viewer {
     const hPos=this.highlight.geometry.getAttribute('position')
     if(hPos)hPos.needsUpdate=true
   }
+  private bindAndApplyModel(model:Geometry){
+    this.model=model;this.path=undefined;this.angle=0
+    this.bindModelGeometry(model)
+    const old=this.band;this.band=-2;this.select(old);this.setLook(this.look,true)
+  }
   private restoreWebGL(){
+    this.pass?.dispose();this.pass=null
     this.gpu?.dispose();this.gpu=undefined
     this.gpuQuery=null;this.gpuQueryPending=false;this.timerExt=null;this.lastGpuMs=null
     if(!this.createRenderer()){this.fallback();return}
@@ -161,6 +247,7 @@ export class Viewer {
     ;(this.highlight.material as MeshBasicMaterial).dispose()
     this.highlight.material=new MeshBasicMaterial({color:0xffc55d,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2,side:DoubleSide})
     if(this.model)this.bindModelGeometry(this.model)
+    if(this.phase!=='idle'&&this.fromField&&this.toField)(this.pass as ParticlePass|null)?.setFields(this.fromField,this.toField)
     this.cpu=false
     this.host.replaceChildren(this.canvas)
     this.width=0;this.height=0;this.lastZoom=-1
@@ -171,6 +258,7 @@ export class Viewer {
   }
   dispose(){
     this.abort.abort();this.resize.disconnect();this.intersection.disconnect();cancelAnimationFrame(this.frame);clearTimeout(this.busyTimer)
+    this.pass?.dispose();this.pass=null
     if(this.gpu&&this.gpuQuery){
       try{const gl=this.gpu.getContext() as WebGL2RenderingContext;if(!gl.isContextLost())gl.deleteQuery(this.gpuQuery)}catch{}
     }
@@ -227,28 +315,197 @@ export class Viewer {
     }
     this.invalidate()
   }
-  setModel(model:Geometry,fit:boolean){
-    if(this.model===model)return
-    this.model=model;this.path=undefined;this.angle=0
-    this.bindModelGeometry(model)
-    this.mid.set((model.min[0]+model.max[0])*.5,(model.min[1]+model.max[1])*.5,(model.min[2]+model.max[2])*.5)
-    const withRadius=model as Geometry & {boundingRadius?:number}
-    let br=withRadius.boundingRadius
-    if(typeof br!=='number'||!Number.isFinite(br)){
-      const positions=model.positions,mx=this.mid.x,my=this.mid.y,mz=this.mid.z
-      let sq=0
-      for(let i=0;i<positions.length;i+=3){
-        const dx=positions[i]-mx,dy=positions[i+1]-my,dz=positions[i+2]-mz
-        const d2=dx*dx+dy*dy+dz*dz
-        if(d2>sq)sq=d2
-      }
-      br=Math.sqrt(sq)
+  private currentMeshAlpha():number{
+    if(this.phase==='idle')return 1
+    const p=transitionProfileFor(this.reason)
+    if(this.phase==='dissolving'){
+      const u=p.dissolveSeconds>0?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
+      return this.handoffAlpha*(1-u)
     }
-    this.radius=br+model.radius*1.4
-    if(fit)this.action('fit')
-    const old=this.band;this.band=-2;this.select(old);this.setLook(this.look,true)
+    if(this.phase==='morphing'){
+      if(!this.pendingModel)return 0
+      const u=p.meshFadeOutSeconds>0?clamp(this.phaseTime/p.meshFadeOutSeconds,0,1):1
+      return this.handoffAlpha*(1-u)
+    }
+    const u=p.settleSeconds>0?clamp(this.settleElapsed/p.settleSeconds,0,1):1
+    return u*u*(3-2*u)
+  }
+  private currentParticleAlpha():number{
+    if(this.phase==='idle')return 0
+    const p=transitionProfileFor(this.reason)
+    if(this.phase==='dissolving'){
+      const u=p.dissolveSeconds>0?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
+      const fadeIn=clamp(u/.65,0,1)
+      return this.handoffParticleAlpha+(1-this.handoffParticleAlpha)*fadeIn
+    }
+    if(this.phase==='morphing'){
+      if(!this.pendingModel)return 1
+      const u=p.meshFadeOutSeconds>0?clamp(this.phaseTime/p.meshFadeOutSeconds,0,1):1
+      return this.handoffParticleAlpha+(1-this.handoffParticleAlpha)*u
+    }
+    const u=p.settleSeconds>0?clamp(this.settleElapsed/p.settleSeconds,0,1):1
+    const fade=u<=.2?0:(u-.2)/.8
+    return 1-fade*fade*(3-2*fade)
+  }
+  private currentFlightParams():FlightParams{
+    const p=transitionProfileFor(this.reason)
+    const invScale=1/Math.max(this.radius,.5)
+    if(this.phase==='dissolving'){
+      const u=p.dissolveSeconds>0?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
+      const breath=u<1?u:.88+.12*Math.cos((this.phaseTime-p.dissolveSeconds)*3)
+      return{t:0,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:breath}
+    }
+    return{t:this.phaseTime,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:0}
+  }
+  beginTransition(reason:TransitionReason){
+    if(reason==='none'||!this.model||this.prefersReducedMotion())return
+    const curMeshAlpha=this.currentMeshAlpha()
+    const curParticleAlpha=this.currentParticleAlpha()
+    if(this.phase==='idle'){
+      this.fromField=sampleKnotField(this.model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+      this.toField=cloneField(this.fromField)
+      this.pendingModel=undefined
+    }else{
+      if(this.pendingModel){
+        this.bindAndApplyModel(this.pendingModel)
+        this.pendingModel=undefined
+      }
+      if(this.fromField&&this.toField){
+        captureFlightSnapshot(this.fromField,this.toField,this.seeds,this.currentFlightParams(),this.fromField)
+        this.toField=cloneField(this.fromField)
+      }else{
+        this.fromField=sampleKnotField(this.model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+        this.toField=cloneField(this.fromField)
+      }
+    }
+    this.handoffAlpha=curMeshAlpha
+    this.handoffParticleAlpha=curParticleAlpha
+    this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
+    this.pass?.setFields(this.fromField,this.toField)
+    this.phase='dissolving'
+    this.reason=reason
+    this.phaseTime=0
+    this.settleElapsed=0
+    this.seq++
+    this.pendingSeq=true
+    this.syncDataset()
+    this.last=0
+    this.invalidate()
+  }
+  cancelTransition(){
+    if(this.phase==='idle')return
+    if(this.pendingModel){
+      this.bindAndApplyModel(this.pendingModel)
+      this.pendingModel=undefined
+    }
+    if(this.fitInterp){
+      this.mid.copy(this.toMid)
+      this.radius=this.toRadius
+      this.fitInterp=false
+    }
+    this.phase='idle'
+    this.reason='none'
+    this.phaseTime=0
+    this.settleElapsed=0
+    this.pendingSeq=false
+    this.syncDataset()
+    this.invalidate()
+  }
+  setModel(model:Geometry,fit:boolean,reason:TransitionReason='none'){
+    if(this.model===model&&!this.pendingModel){
+      if(this.phase!=='idle')this.cancelTransition()
+      if(fit)this.action('fit')
+      return
+    }
+    const {mid:nextMid,radius:nextRadius}=modelBounds(model)
+    if(reason==='none'||this.prefersReducedMotion()){
+      if(this.phase==='idle'||this.prefersReducedMotion()){
+        if(this.phase!=='idle'){
+          this.phase='idle';this.reason='none';this.phaseTime=0;this.settleElapsed=0
+          this.pendingSeq=false;this.pendingModel=undefined;this.fitInterp=false
+          this.syncDataset()
+        }
+        this.bindAndApplyModel(model)
+        this.mid.copy(nextMid);this.radius=nextRadius
+        if(fit)this.action('fit')
+        this.invalidate()
+        return
+      }
+      this.toField=sampleKnotField(model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+      this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
+      if(this.fromField)this.pass?.setFields(this.fromField,this.toField)
+      if(this.pendingModel!==undefined){
+        this.pendingModel=model
+      }else{
+        this.bindAndApplyModel(model)
+      }
+      if(fit){
+        if(this.fitInterp){this.toMid.copy(nextMid);this.toRadius=nextRadius}
+        else{this.mid.copy(nextMid);this.radius=nextRadius}
+        this.action('fit')
+      }else if(!this.fitInterp){
+        this.mid.copy(nextMid);this.radius=nextRadius
+      }
+      this.invalidate()
+      return
+    }
+
+    const nextTo=sampleKnotField(model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+    if(this.phase==='idle'||!this.fromField||!this.toField){
+      this.fromField=this.model
+        ?sampleKnotField(this.model,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+        :cloneField(nextTo)
+    }else{
+      captureFlightSnapshot(this.fromField,this.toField,this.seeds,this.currentFlightParams(),this.fromField)
+    }
+    this.toField=nextTo
+    this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
+
+    const curMeshAlpha=this.currentMeshAlpha()
+    const curParticleAlpha=this.currentParticleAlpha()
+
+    if(this.pendingModel){
+      this.bindAndApplyModel(this.pendingModel)
+      this.pendingModel=undefined
+    }
+    if(this.model&&curMeshAlpha>.001){
+      this.pendingModel=model
+      this.handoffAlpha=curMeshAlpha
+      this.handoffParticleAlpha=curParticleAlpha
+    }else{
+      this.pendingModel=undefined
+      this.handoffAlpha=0
+      this.handoffParticleAlpha=curParticleAlpha
+      this.bindAndApplyModel(model)
+    }
+
+    if(fit){
+      this.fromMid.copy(this.mid);this.fromRadius=this.radius
+      this.toMid.copy(nextMid);this.toRadius=nextRadius
+      this.pan.set(0,0);this.zoom=1
+      this.fitInterp=Boolean(this.model)
+      if(!this.fitInterp){this.mid.copy(nextMid);this.radius=nextRadius}
+    }else{
+      this.fitInterp=false
+      this.mid.copy(nextMid);this.radius=nextRadius
+    }
+
+    this.pass?.setFields(this.fromField,this.toField)
+    this.phase='morphing'
+    this.reason=reason
+    this.phaseTime=0
+    this.settleElapsed=0
+    if(!this.pendingSeq)this.seq++
+    this.pendingSeq=false
+    this.syncDataset()
+    this.last=0
+    this.invalidate()
   }
   select(k:number){
+    if(k>=0&&this.pendingModel){
+      this.bindAndApplyModel(this.pendingModel)
+      this.pendingModel=undefined
+    }
     if(!this.model||this.band===k)return
     this.band=k;this.highlight.visible=k>=0&&this.look.surface
     if(k>=0){
@@ -261,6 +518,14 @@ export class Viewer {
   setLook(look:Look,newMesh=false){
     const recolor=newMesh||look.edge!==this.look.edge
     this.look=look
+    if(!newMesh&&this.phase!=='idle'){
+      const targetModel=this.pendingModel??this.model
+      if(targetModel&&this.fromField){
+        this.toField=sampleKnotField(targetModel,look,PARTICLE_BUDGET_GPU,this.seeds)
+        this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
+        this.pass?.setFields(this.fromField,this.toField)
+      }
+    }
     if(!this.model)return
     const {radius,tube}=this.model
     apply(this.skin.material,look,radius);apply(this.link.material,look,radius)
@@ -358,53 +623,186 @@ export class Viewer {
   }
   private draw(width:number,height:number,isExport=false){
     if(!this.model)return
+    if(isExport){
+      const savedModel=this.model
+      const exportTarget=this.pendingModel??this.model
+      const swapped=Boolean(this.pendingModel&&this.pendingModel!==this.model)
+      const savedMid=this.mid.clone()
+      const savedRadius=this.radius
+      const savedBand=this.band
+      try{
+        if(swapped&&exportTarget){
+          this.bindAndApplyModel(exportTarget)
+          if(savedBand>=0){this.band=-2;this.select(savedBand)}
+        }
+        if(this.fitInterp){
+          this.mid.copy(this.toMid)
+          this.radius=this.toRadius
+        }
+        const cam=this.camera(width,height)
+        if(this.width!==width||this.height!==height){
+          this.width=width;this.height=height
+          if(this.cpu){this.soft.width=width;this.soft.height=height}
+          else this.gpu!.setSize(width,height,false)
+        }
+        if(this.cpu){
+          const ctx=this.soft.getContext('2d');if(!ctx)throw Error('Canvas unavailable')
+          software(ctx,this.model,cam,this.look,this.band,1)
+        }else{
+          this.gpu!.setRenderTarget(null)
+          this.gpu!.render(this.scene,cam)
+        }
+      }finally{
+        if(swapped&&savedModel){
+          this.bindAndApplyModel(savedModel)
+          if(savedBand>=0){this.band=-2;this.select(savedBand)}
+        }
+        this.mid.copy(savedMid)
+        this.radius=savedRadius
+      }
+      return
+    }
+
     const cam=this.camera(width,height)
     if(this.width!==width||this.height!==height){
       this.width=width;this.height=height
       if(this.cpu){this.soft.width=width;this.soft.height=height}
       else this.gpu!.setSize(width,height,false)
     }
+    const meshAlpha=this.currentMeshAlpha()
+    const particleAlpha=this.currentParticleAlpha()
     const t0=performance.now()
     if(this.cpu){
       const ctx=this.soft.getContext('2d');if(!ctx)throw Error('Canvas unavailable')
-      software(ctx,this.model,cam,this.look,this.band)
-      if(!isExport){
-        this.lastDrawCalls=(this.look.surface||this.look.wire?1:0)+(this.look.boundary?1:0)
-        this.lastTriangles=((this.look.surface||this.look.wire)?this.model.faces.length/3:0)+(this.look.boundary?this.model.tube.faces.length/3:0)
+      if(meshAlpha>.001){
+        software(ctx,this.model,cam,this.look,this.band,meshAlpha)
+      }else{
+        ctx.clearRect(0,0,width,height)
       }
+      if(particleAlpha>.001&&this.fromField&&this.toField&&this.cpuPicks.length>0){
+        const focusDistance=cam.position.distanceTo(this.mid)
+        softwareParticles(ctx,this.fromField,this.toField,this.seeds,this.cpuPicks,this.currentFlightParams(),particleAlpha,cam,this.look,focusDistance)
+      }
+      this.lastDrawCalls=(meshAlpha>.001?(this.look.surface||this.look.wire?1:0)+(this.look.boundary?1:0):0)+(particleAlpha>.001?1:0)
+      this.lastTriangles=meshAlpha>.001?((this.look.surface||this.look.wire)?this.model.faces.length/3:0)+(this.look.boundary?this.model.tube.faces.length/3:0):0
     }else{
       const gl=this.gpu!.getContext() as WebGL2RenderingContext
       this.pollGpuTimer(gl)
       let startedQuery=false
-      if(!isExport&&this.timerExt&&!this.gpuQueryPending&&!gl.isContextLost()){
+      if(this.timerExt&&!this.gpuQueryPending&&!gl.isContextLost()){
         try{
           if(!this.gpuQuery)this.gpuQuery=gl.createQuery()
           if(this.gpuQuery){gl.beginQuery(this.timerExt.TIME_ELAPSED_EXT,this.gpuQuery);startedQuery=true}
         }catch{startedQuery=false}
       }
-      this.gpu!.render(this.scene,cam)
+      this.gpu!.getDrawingBufferSize(this.bufSize)
+      const bufW=Math.max(1,this.bufSize.x)
+      const bufH=Math.max(1,this.bufSize.y)
+      if(meshAlpha>=.999){
+        this.gpu!.setRenderTarget(null)
+        this.gpu!.render(this.scene,cam)
+      }else if(meshAlpha>.001&&this.pass){
+        const target=this.pass.beginSceneFade(this.gpu!,bufW,bufH)
+        this.gpu!.render(this.scene,cam)
+        this.pass.compositeSceneFade(this.gpu!,target,meshAlpha)
+      }else{
+        const prevClearAlpha=this.gpu!.getClearAlpha()
+        this.gpu!.getClearColor(this.tmpColor)
+        this.gpu!.setRenderTarget(null)
+        this.gpu!.setClearColor(0x000000,0)
+        this.gpu!.clear(true,true,false)
+        this.gpu!.setClearColor(this.tmpColor,prevClearAlpha)
+      }
+      if(particleAlpha>.001&&this.pass&&this.fromField&&this.toField){
+        this.pass.renderParticles(this.gpu!,{
+          width:bufW,
+          height:bufH,
+          camera:cam,
+          look:this.look,
+          flight:this.currentFlightParams(),
+          particleAlpha,
+          focusDistance:cam.position.distanceTo(this.mid),
+          renderRadius:this.radius,
+        })
+      }
       if(startedQuery){
         try{gl.endQuery(this.timerExt!.TIME_ELAPSED_EXT);this.gpuQueryPending=true}
         catch{this.gpuQueryPending=false}
       }
-      if(!isExport){
-        this.lastDrawCalls=this.gpu!.info.render.calls
-        this.lastTriangles=this.gpu!.info.render.triangles
-      }
+      this.lastDrawCalls=this.gpu!.info.render.calls
+      this.lastTriangles=this.gpu!.info.render.triangles
     }
-    if(isExport)return
     this.lastFrameMs=performance.now()-t0
     this.reportMetrics(!this.isMoving)
+  }
+  private advanceTransition(dt:number){
+    if(this.phase==='idle')return
+    const p=transitionProfileFor(this.reason)
+    if(this.phase==='dissolving'){
+      this.phaseTime+=dt
+      return
+    }
+    if(this.phase==='morphing'){
+      this.phaseTime+=dt
+      if(this.pendingModel&&this.phaseTime>=p.meshFadeOutSeconds){
+        this.bindAndApplyModel(this.pendingModel)
+        this.pendingModel=undefined
+      }
+      const morphEnd=p.staggerSeconds+p.flightSeconds*1.18
+      if(this.fitInterp){
+        const frac=morphEnd>0?clamp(this.phaseTime/morphEnd,0,1):1
+        const e=frac*frac*frac*(frac*(frac*6-15)+10)
+        this.mid.lerpVectors(this.fromMid,this.toMid,e)
+        this.radius=this.fromRadius+(this.toRadius-this.fromRadius)*e
+      }
+      const settleStart=Math.max(0,morphEnd-p.settleSeconds*.45)
+      if(this.phaseTime>=settleStart){
+        if(this.pendingModel){
+          this.bindAndApplyModel(this.pendingModel)
+          this.pendingModel=undefined
+        }
+        this.phase='settling'
+        this.settleElapsed=this.phaseTime-settleStart
+        this.syncDataset()
+      }
+      return
+    }
+    if(this.phase==='settling'){
+      this.phaseTime+=dt
+      this.settleElapsed+=dt
+      const morphEnd=p.staggerSeconds+p.flightSeconds*1.18
+      if(this.fitInterp){
+        const frac=morphEnd>0?clamp(this.phaseTime/morphEnd,0,1):1
+        const e=frac*frac*frac*(frac*(frac*6-15)+10)
+        this.mid.lerpVectors(this.fromMid,this.toMid,e)
+        this.radius=this.fromRadius+(this.toRadius-this.fromRadius)*e
+        if(frac>=1){this.mid.copy(this.toMid);this.radius=this.toRadius;this.fitInterp=false}
+      }
+      const u=p.settleSeconds>0?clamp(this.settleElapsed/p.settleSeconds,0,1):1
+      if(u>=1){
+        if(this.fitInterp){this.mid.copy(this.toMid);this.radius=this.toRadius;this.fitInterp=false}
+        this.phase='idle'
+        this.reason='none'
+        this.phaseTime=0
+        this.settleElapsed=0
+        this.pendingSeq=false
+        this.syncDataset()
+      }
+    }
   }
   private paint=(now:number)=>{
     this.frame=0
     if(!this.model||!this.active||document.hidden)return
-    const moving=this.ride.on?!this.ride.paused:this.spin
+    const dt=this.last?clamp((now-this.last)/1000,0,.05):0;this.last=now
+    this.advanceTransition(dt)
+    const spinning=this.ride.on?!this.ride.paused:this.spin
+    const moving=spinning||this.phase!=='idle'
     this.isMoving=moving
-    const dt=this.last?clamp((now-this.last)/1000,0,.06):0;this.last=now
-    if(moving){
+    if(spinning){
       if(this.ride.on)this.angle=(this.angle+dt*this.ride.speed/22)%1
       else this.rotation.premultiply(new Quaternion().setFromAxisAngle(new Vector3(0,0,1),dt*.38))
+    }
+    if(moving){
       if(!this.fpsWindowStart){this.fpsWindowStart=now;this.fpsFrames=0}
       this.fpsFrames++
       const elapsed=now-this.fpsWindowStart
