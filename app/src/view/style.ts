@@ -10,9 +10,10 @@ export type Look={
   thickness:number;surface:boolean;boundary:boolean;wire:boolean;flat:boolean;colors:boolean
   projection:boolean;focal:number;light:number;grid:boolean;twoSided:boolean
   texture:number;textureScale:number
+  transitions:boolean;dissolveSpeed:number;flightSpeed:number;settleSpeed:number
 }
 export const paper='#f3f4f1'
-export const initialLook:Look={front:palettes[0][1],back:palettes[0][2],edge:palettes[0][3],ground:paper,opacity:1,gloss:.64,thickness:1,surface:true,boundary:true,wire:false,flat:false,colors:true,projection:false,focal:35,light:32,grid:true,twoSided:true,texture:1,textureScale:7}
+export const initialLook:Look={front:palettes[0][1],back:palettes[0][2],edge:palettes[0][3],ground:paper,opacity:1,gloss:.64,thickness:1,surface:true,boundary:true,wire:false,flat:false,colors:true,projection:false,focal:35,light:32,grid:true,twoSided:true,texture:1,textureScale:7,transitions:true,dissolveSpeed:1,flightSpeed:1,settleSpeed:1}
 export type Ride={on:boolean;paused:boolean;speed:number;track:number;restart:number;offset:number;roll:number}
 export const still:Ride={on:false,paused:false,speed:1,track:0,restart:0,offset:1,roll:0}
 export type ViewAction='fit'|'reset'|'in'|'out'|'front'|'right'|'top'|'left'|'up'|'down'|'turn'

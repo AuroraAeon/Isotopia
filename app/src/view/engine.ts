@@ -7,14 +7,18 @@ import {
   PARTICLE_BUDGET_CPU,
   PARTICLE_BUDGET_GPU,
   captureFlightSnapshot,
+  computeTransitionSchedule,
   createParticleSeeds,
+  permuteParticleField,
   sampleKnotField,
   selectStratifiedIndices,
   transitionProfileFor,
   type FlightParams,
   type ParticleField,
   type TransitionPhase,
+  type TransitionProfile,
   type TransitionReason,
+  type TransitionTiming,
 } from './particles.ts'
 import {ParticlePass} from './particlePass.ts'
 
@@ -126,6 +130,8 @@ export class Viewer {
   private lastTriangles=0
   private phase:TransitionPhase='idle'
   private reason:TransitionReason='none'
+  private activeProfile:TransitionProfile=transitionProfileFor('none')
+  private morphDissolveAlpha=0
   private seq=0
   private pendingSeq=false
   private phaseTime=0
@@ -186,6 +192,21 @@ export class Viewer {
   }
   private prefersReducedMotion(){
     return typeof window!=='undefined'&&typeof window.matchMedia==='function'&&window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  }
+  private smoothstep(u:number){
+    const x=clamp(u,0,1)
+    return x*x*(3-2*x)
+  }
+  private transitionTiming():TransitionTiming{
+    return{
+      enabled:this.look.transitions,
+      dissolveSpeed:this.look.dissolveSpeed,
+      flightSpeed:this.look.flightSpeed,
+      settleSpeed:this.look.settleSpeed,
+    }
+  }
+  private transitionsAllowed(){
+    return this.look.transitions&&!this.prefersReducedMotion()
   }
   private syncDataset(){
     this.host.dataset.transitionState=this.phase
@@ -317,48 +338,63 @@ export class Viewer {
   }
   private currentMeshAlpha():number{
     if(this.phase==='idle')return 1
-    const p=transitionProfileFor(this.reason)
+    const p=this.activeProfile
     if(this.phase==='dissolving'){
-      const u=p.dissolveSeconds>0?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
-      return this.handoffAlpha*(1-u)
+      const u=p.dissolveSeconds>1e-6?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
+      return this.handoffAlpha*(1-this.smoothstep(u))
     }
     if(this.phase==='morphing'){
       if(!this.pendingModel)return 0
-      const u=p.meshFadeOutSeconds>0?clamp(this.phaseTime/p.meshFadeOutSeconds,0,1):1
-      return this.handoffAlpha*(1-u)
+      const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
+      const u=sch.dissolveTail>1e-6?clamp(this.phaseTime/sch.dissolveTail,0,1):1
+      return this.handoffAlpha*(1-this.smoothstep(u))
     }
-    const u=p.settleSeconds>0?clamp(this.settleElapsed/p.settleSeconds,0,1):1
-    return u*u*(3-2*u)
+    const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
+    const u=sch.settleSeconds>1e-6?clamp(this.settleElapsed/sch.settleSeconds,0,1):1
+    return this.smoothstep(u)
   }
   private currentParticleAlpha():number{
     if(this.phase==='idle')return 0
-    const p=transitionProfileFor(this.reason)
+    const p=this.activeProfile
     if(this.phase==='dissolving'){
-      const u=p.dissolveSeconds>0?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
-      const fadeIn=clamp(u/.65,0,1)
+      const u=p.dissolveSeconds>1e-6?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
+      const fadeIn=this.smoothstep(u/.7)
       return this.handoffParticleAlpha+(1-this.handoffParticleAlpha)*fadeIn
     }
     if(this.phase==='morphing'){
       if(!this.pendingModel)return 1
-      const u=p.meshFadeOutSeconds>0?clamp(this.phaseTime/p.meshFadeOutSeconds,0,1):1
-      return this.handoffParticleAlpha+(1-this.handoffParticleAlpha)*u
+      const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
+      const u=sch.dissolveTail>1e-6?clamp(this.phaseTime/sch.dissolveTail,0,1):1
+      const fadeIn=this.smoothstep(u/.75)
+      return this.handoffParticleAlpha+(1-this.handoffParticleAlpha)*fadeIn
     }
-    const u=p.settleSeconds>0?clamp(this.settleElapsed/p.settleSeconds,0,1):1
-    const fade=u<=.2?0:(u-.2)/.8
-    return 1-fade*fade*(3-2*fade)
+    const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
+    const u=sch.settleSeconds>1e-6?clamp(this.settleElapsed/sch.settleSeconds,0,1):1
+    return 1-this.smoothstep((u-.18)/.82)
   }
   private currentFlightParams():FlightParams{
-    const p=transitionProfileFor(this.reason)
+    const p=this.activeProfile
     const invScale=1/Math.max(this.radius,.5)
     if(this.phase==='dissolving'){
-      const u=p.dissolveSeconds>0?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
-      const breath=u<1?u:.88+.12*Math.cos((this.phaseTime-p.dissolveSeconds)*3)
+      const u=p.dissolveSeconds>1e-6?clamp(this.phaseTime/p.dissolveSeconds,0,1):1
+      const breath=u<1?this.smoothstep(u):.88+.12*Math.cos((this.phaseTime-p.dissolveSeconds)*3)
       return{t:0,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:breath}
     }
-    return{t:this.phaseTime,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:0}
+    const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
+    const flightT=Math.max(0,this.phaseTime-sch.flightDelay)
+    let scatter=0
+    if(this.phase==='morphing'&&sch.dissolveTail>1e-6){
+      if(this.phaseTime<sch.flightDelay&&sch.flightDelay>1e-6){
+        scatter=.42*this.smoothstep(this.phaseTime/sch.flightDelay)
+      }else{
+        const release=Math.max(.08,sch.dissolveTail-sch.flightDelay)
+        scatter=.42*(1-this.smoothstep((this.phaseTime-sch.flightDelay)/release))
+      }
+    }
+    return{t:flightT,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:scatter}
   }
   beginTransition(reason:TransitionReason){
-    if(reason==='none'||!this.model||this.prefersReducedMotion())return
+    if(reason==='none'||!this.model||!this.transitionsAllowed())return
     const curMeshAlpha=this.currentMeshAlpha()
     const curParticleAlpha=this.currentParticleAlpha()
     if(this.phase==='idle'){
@@ -367,7 +403,7 @@ export class Viewer {
       this.pendingModel=undefined
     }else{
       if(this.pendingModel){
-        this.bindAndApplyModel(this.pendingModel)
+        if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
         this.pendingModel=undefined
       }
       if(this.fromField&&this.toField){
@@ -380,6 +416,8 @@ export class Viewer {
     }
     this.handoffAlpha=curMeshAlpha
     this.handoffParticleAlpha=curParticleAlpha
+    this.morphDissolveAlpha=0
+    this.activeProfile=transitionProfileFor(reason,this.transitionTiming())
     this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
     this.pass?.setFields(this.fromField,this.toField)
     this.phase='dissolving'
@@ -392,10 +430,47 @@ export class Viewer {
     this.last=0
     this.invalidate()
   }
+  previewTransition(){
+    if(!this.model||!this.transitionsAllowed())return
+    const targetModel=this.pendingModel??this.model
+    const nextTo=sampleKnotField(targetModel,this.look,PARTICLE_BUDGET_GPU,this.seeds)
+    const curMeshAlpha=this.currentMeshAlpha()
+    const curParticleAlpha=this.currentParticleAlpha()
+    if(this.phase==='idle'||!this.fromField||!this.toField){
+      this.fromField=permuteParticleField(nextTo)
+    }else{
+      captureFlightSnapshot(this.fromField,this.toField,this.seeds,this.currentFlightParams(),this.fromField)
+    }
+    this.toField=nextTo
+    this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
+    if(curMeshAlpha>.001){
+      this.pendingModel=targetModel
+      this.handoffAlpha=curMeshAlpha
+      this.handoffParticleAlpha=curParticleAlpha
+      this.morphDissolveAlpha=curMeshAlpha
+    }else{
+      this.pendingModel=undefined
+      this.handoffAlpha=0
+      this.handoffParticleAlpha=curParticleAlpha
+      this.morphDissolveAlpha=0
+    }
+    this.fitInterp=false
+    this.activeProfile=transitionProfileFor('knot-switch',this.transitionTiming())
+    this.pass?.setFields(this.fromField,this.toField)
+    this.phase='morphing'
+    this.reason='knot-switch'
+    this.phaseTime=0
+    this.settleElapsed=0
+    this.seq++
+    this.pendingSeq=false
+    this.syncDataset()
+    this.last=0
+    this.invalidate()
+  }
   cancelTransition(){
     if(this.phase==='idle')return
     if(this.pendingModel){
-      this.bindAndApplyModel(this.pendingModel)
+      if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
       this.pendingModel=undefined
     }
     if(this.fitInterp){
@@ -405,6 +480,8 @@ export class Viewer {
     }
     this.phase='idle'
     this.reason='none'
+    this.activeProfile=transitionProfileFor('none')
+    this.morphDissolveAlpha=0
     this.phaseTime=0
     this.settleElapsed=0
     this.pendingSeq=false
@@ -418,10 +495,12 @@ export class Viewer {
       return
     }
     const {mid:nextMid,radius:nextRadius}=modelBounds(model)
-    if(reason==='none'||this.prefersReducedMotion()){
-      if(this.phase==='idle'||this.prefersReducedMotion()){
+    const allow=this.transitionsAllowed()
+    if(reason==='none'||!allow){
+      if(this.phase==='idle'||!allow){
         if(this.phase!=='idle'){
-          this.phase='idle';this.reason='none';this.phaseTime=0;this.settleElapsed=0
+          this.phase='idle';this.reason='none';this.activeProfile=transitionProfileFor('none')
+          this.morphDissolveAlpha=0;this.phaseTime=0;this.settleElapsed=0
           this.pendingSeq=false;this.pendingModel=undefined;this.fitInterp=false
           this.syncDataset()
         }
@@ -465,17 +544,19 @@ export class Viewer {
     const curParticleAlpha=this.currentParticleAlpha()
 
     if(this.pendingModel){
-      this.bindAndApplyModel(this.pendingModel)
+      if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
       this.pendingModel=undefined
     }
     if(this.model&&curMeshAlpha>.001){
       this.pendingModel=model
       this.handoffAlpha=curMeshAlpha
       this.handoffParticleAlpha=curParticleAlpha
+      this.morphDissolveAlpha=curMeshAlpha
     }else{
       this.pendingModel=undefined
       this.handoffAlpha=0
       this.handoffParticleAlpha=curParticleAlpha
+      this.morphDissolveAlpha=0
       this.bindAndApplyModel(model)
     }
 
@@ -490,6 +571,7 @@ export class Viewer {
       this.mid.copy(nextMid);this.radius=nextRadius
     }
 
+    this.activeProfile=transitionProfileFor(reason,this.transitionTiming())
     this.pass?.setFields(this.fromField,this.toField)
     this.phase='morphing'
     this.reason=reason
@@ -516,9 +598,52 @@ export class Viewer {
     this.invalidate()
   }
   setLook(look:Look,newMesh=false){
-    const recolor=newMesh||look.edge!==this.look.edge
+    const prev=this.look
+    const recolor=newMesh||look.edge!==prev.edge
+    const fieldVisualChanged=
+      look.front!==prev.front||
+      look.back!==prev.back||
+      look.edge!==prev.edge||
+      look.ground!==prev.ground||
+      look.surface!==prev.surface||
+      look.boundary!==prev.boundary||
+      look.wire!==prev.wire||
+      look.twoSided!==prev.twoSided||
+      look.colors!==prev.colors
+    const timingChanged=
+      look.transitions!==prev.transitions||
+      look.dissolveSpeed!==prev.dissolveSpeed||
+      look.flightSpeed!==prev.flightSpeed||
+      look.settleSpeed!==prev.settleSpeed
     this.look=look
     if(!newMesh&&this.phase!=='idle'){
+      if(!look.transitions){
+        this.cancelTransition()
+      }else if(timingChanged){
+        const oldP=this.activeProfile
+        const newP=transitionProfileFor(this.reason,this.transitionTiming())
+        if(this.phase==='dissolving'){
+          if(oldP.dissolveSeconds>1e-6&&newP.dissolveSeconds>1e-6){
+            this.phaseTime=this.phaseTime*(newP.dissolveSeconds/oldP.dissolveSeconds)
+          }
+        }else if(this.phase==='morphing'){
+          const oldSch=computeTransitionSchedule(oldP,this.morphDissolveAlpha)
+          const newSch=computeTransitionSchedule(newP,this.morphDissolveAlpha)
+          if(oldSch.settleStart>1e-6&&newSch.settleStart>1e-6){
+            this.phaseTime=clamp(this.phaseTime/oldSch.settleStart,0,1)*newSch.settleStart
+          }
+        }else if(this.phase==='settling'){
+          const newSch=computeTransitionSchedule(newP,this.morphDissolveAlpha)
+          if(oldP.settleSeconds>1e-6&&newP.settleSeconds>1e-6){
+            const frac=clamp(this.settleElapsed/oldP.settleSeconds,0,1)
+            this.settleElapsed=frac*newP.settleSeconds
+            this.phaseTime=newSch.settleStart+this.settleElapsed
+          }
+        }
+        this.activeProfile=newP
+      }
+    }
+    if(!newMesh&&this.phase!=='idle'&&fieldVisualChanged){
       const targetModel=this.pendingModel??this.model
       if(targetModel&&this.fromField){
         this.toField=sampleKnotField(targetModel,look,PARTICLE_BUDGET_GPU,this.seeds)
@@ -737,32 +862,31 @@ export class Viewer {
   }
   private advanceTransition(dt:number){
     if(this.phase==='idle')return
-    const p=transitionProfileFor(this.reason)
+    const p=this.activeProfile
     if(this.phase==='dissolving'){
       this.phaseTime+=dt
       return
     }
+    const sch=computeTransitionSchedule(p,this.morphDissolveAlpha)
     if(this.phase==='morphing'){
       this.phaseTime+=dt
-      if(this.pendingModel&&this.phaseTime>=p.meshFadeOutSeconds){
-        this.bindAndApplyModel(this.pendingModel)
+      if(this.pendingModel&&this.phaseTime>=sch.dissolveTail){
+        if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
         this.pendingModel=undefined
       }
-      const morphEnd=p.staggerSeconds+p.flightSeconds*1.18
       if(this.fitInterp){
-        const frac=morphEnd>0?clamp(this.phaseTime/morphEnd,0,1):1
+        const frac=sch.flightSpan>1e-6?clamp((this.phaseTime-sch.flightDelay)/sch.flightSpan,0,1):1
         const e=frac*frac*frac*(frac*(frac*6-15)+10)
         this.mid.lerpVectors(this.fromMid,this.toMid,e)
         this.radius=this.fromRadius+(this.toRadius-this.fromRadius)*e
       }
-      const settleStart=Math.max(0,morphEnd-p.settleSeconds*.45)
-      if(this.phaseTime>=settleStart){
+      if(this.phaseTime>=sch.settleStart){
         if(this.pendingModel){
-          this.bindAndApplyModel(this.pendingModel)
+          if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
           this.pendingModel=undefined
         }
         this.phase='settling'
-        this.settleElapsed=this.phaseTime-settleStart
+        this.settleElapsed=this.phaseTime-sch.settleStart
         this.syncDataset()
       }
       return
@@ -770,19 +894,20 @@ export class Viewer {
     if(this.phase==='settling'){
       this.phaseTime+=dt
       this.settleElapsed+=dt
-      const morphEnd=p.staggerSeconds+p.flightSeconds*1.18
       if(this.fitInterp){
-        const frac=morphEnd>0?clamp(this.phaseTime/morphEnd,0,1):1
+        const frac=sch.flightSpan>1e-6?clamp((this.phaseTime-sch.flightDelay)/sch.flightSpan,0,1):1
         const e=frac*frac*frac*(frac*(frac*6-15)+10)
         this.mid.lerpVectors(this.fromMid,this.toMid,e)
         this.radius=this.fromRadius+(this.toRadius-this.fromRadius)*e
         if(frac>=1){this.mid.copy(this.toMid);this.radius=this.toRadius;this.fitInterp=false}
       }
-      const u=p.settleSeconds>0?clamp(this.settleElapsed/p.settleSeconds,0,1):1
+      const u=sch.settleSeconds>1e-6?clamp(this.settleElapsed/sch.settleSeconds,0,1):1
       if(u>=1){
         if(this.fitInterp){this.mid.copy(this.toMid);this.radius=this.toRadius;this.fitInterp=false}
         this.phase='idle'
         this.reason='none'
+        this.activeProfile=transitionProfileFor('none')
+        this.morphDissolveAlpha=0
         this.phaseTime=0
         this.settleElapsed=0
         this.pendingSeq=false

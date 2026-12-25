@@ -3,9 +3,34 @@ import { tint, type Look } from './style.ts'
 
 export const PARTICLE_BUDGET_GPU = 20_000
 export const PARTICLE_BUDGET_CPU = 5_000
+export const TRANSITION_SPEED_MIN = 0.25
+export const TRANSITION_SPEED_MAX = 4
 
 export type TransitionReason = 'none' | 'knot-switch' | 'braid-edit' | 'reduction-toggle'
 export type TransitionPhase = 'idle' | 'dissolving' | 'morphing' | 'settling'
+
+export type TransitionTiming = {
+  enabled: boolean
+  dissolveSpeed: number
+  flightSpeed: number
+  settleSpeed: number
+}
+
+export const DEFAULT_TRANSITION_TIMING: TransitionTiming = {
+  enabled: true,
+  dissolveSpeed: 1,
+  flightSpeed: 1,
+  settleSpeed: 1,
+}
+
+export type TransitionSchedule = {
+  dissolveTail: number
+  flightDelay: number
+  flightSpan: number
+  settleStart: number
+  settleSeconds: number
+  totalMorphToIdle: number
+}
 
 export type TransitionProfile = {
   flightSeconds: number
@@ -39,25 +64,25 @@ const PROFILES: Record<TransitionReason, TransitionProfile> = {
   'knot-switch': {
     flightSeconds: 1.35,
     staggerSeconds: 0.55,
-    dissolveSeconds: 0.16,
-    meshFadeOutSeconds: 0.12,
-    settleSeconds: 0.28,
+    dissolveSeconds: 0.36,
+    meshFadeOutSeconds: 0.36,
+    settleSeconds: 0.48,
     swirl: 0.34,
   },
   'braid-edit': {
     flightSeconds: 0.9,
     staggerSeconds: 0.35,
-    dissolveSeconds: 0.12,
-    meshFadeOutSeconds: 0.1,
-    settleSeconds: 0.22,
+    dissolveSeconds: 0.26,
+    meshFadeOutSeconds: 0.26,
+    settleSeconds: 0.34,
     swirl: 0.24,
   },
   'reduction-toggle': {
     flightSeconds: 1.05,
     staggerSeconds: 0.4,
-    dissolveSeconds: 0.14,
-    meshFadeOutSeconds: 0.11,
-    settleSeconds: 0.25,
+    dissolveSeconds: 0.3,
+    meshFadeOutSeconds: 0.3,
+    settleSeconds: 0.4,
     swirl: 0.28,
   },
   none: {
@@ -70,8 +95,83 @@ const PROFILES: Record<TransitionReason, TransitionProfile> = {
   },
 }
 
-export function transitionProfileFor(reason: TransitionReason): TransitionProfile {
-  return { ...PROFILES[reason] }
+export function sanitizeTransitionSpeed(v: unknown, fallback = 1): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback
+  return clamp(v, TRANSITION_SPEED_MIN, TRANSITION_SPEED_MAX)
+}
+
+export function sanitizeTransitionTiming(timing?: Partial<TransitionTiming>): TransitionTiming {
+  return {
+    enabled: timing?.enabled ?? DEFAULT_TRANSITION_TIMING.enabled,
+    dissolveSpeed: sanitizeTransitionSpeed(timing?.dissolveSpeed, DEFAULT_TRANSITION_TIMING.dissolveSpeed),
+    flightSpeed: sanitizeTransitionSpeed(timing?.flightSpeed, DEFAULT_TRANSITION_TIMING.flightSpeed),
+    settleSpeed: sanitizeTransitionSpeed(timing?.settleSpeed, DEFAULT_TRANSITION_TIMING.settleSpeed),
+  }
+}
+
+export function speedFromExponent(exp: number): number {
+  const e = clamp(Number.isFinite(exp) ? exp : 0, -2, 2)
+  const raw = Math.pow(2, e)
+  return raw < 1 ? Math.round(raw * 100) / 100 : raw < 2 ? Math.round(raw * 20) / 20 : Math.round(raw * 10) / 10
+}
+
+export function exponentFromSpeed(speed: number): number {
+  return Math.log2(sanitizeTransitionSpeed(speed, 1))
+}
+
+export function computeTransitionSchedule(profile: TransitionProfile, handoffAlpha: number): TransitionSchedule {
+  const alpha = clamp(Number.isFinite(handoffAlpha) ? handoffAlpha : 0, 0, 1)
+  const dissolveTail = Math.max(0, profile.meshFadeOutSeconds * alpha)
+  const flightSpan = Math.max(0, profile.staggerSeconds + profile.flightSeconds * 1.18)
+  const flightDelay = dissolveTail * 0.65
+  const settleOverlap = Math.min(profile.settleSeconds * 0.25, flightSpan * 0.18, 0.16)
+  const settleStart = Math.max(dissolveTail, flightDelay + Math.max(0, flightSpan - settleOverlap))
+  const settleSeconds = Math.max(0, profile.settleSeconds)
+  return {
+    dissolveTail,
+    flightDelay,
+    flightSpan,
+    settleStart,
+    settleSeconds,
+    totalMorphToIdle: settleStart + settleSeconds,
+  }
+}
+
+export function permuteParticleField(src: ParticleField): ParticleField {
+  const n = Math.max(0, Math.min(src.count, Math.floor(src.pos.length / 4)))
+  const shift = n <= 1 ? 0 : Math.max(1, Math.floor(n * 0.3819660113)) % n
+  const pos = new Float32Array(n * 4)
+  const col = new Float32Array(n * 4)
+  const delay = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    const s = (i + shift) % n
+    const io = i * 4
+    const so = s * 4
+    pos[io] = src.pos[so]
+    pos[io + 1] = src.pos[so + 1]
+    pos[io + 2] = src.pos[so + 2]
+    pos[io + 3] = src.pos[so + 3]
+    col[io] = src.col[so]
+    col[io + 1] = src.col[so + 1]
+    col[io + 2] = src.col[so + 2]
+    col[io + 3] = src.col[so + 3]
+    delay[i] = src.delay[s]
+  }
+  return { count: n, pos, col, delay, boundingRadius: src.boundingRadius }
+}
+
+export function transitionProfileFor(reason: TransitionReason, timing?: Partial<TransitionTiming>): TransitionProfile {
+  if (reason === 'none' || timing?.enabled === false) return { ...PROFILES.none }
+  const base = PROFILES[reason]
+  const t = sanitizeTransitionTiming(timing)
+  return {
+    flightSeconds: base.flightSeconds / t.flightSpeed,
+    staggerSeconds: base.staggerSeconds / t.flightSpeed,
+    dissolveSeconds: base.dissolveSeconds / t.dissolveSpeed,
+    meshFadeOutSeconds: base.meshFadeOutSeconds / t.dissolveSpeed,
+    settleSeconds: base.settleSeconds / t.settleSpeed,
+    swirl: base.swirl,
+  }
 }
 
 export function hexRgb(hex: string): [number, number, number] {

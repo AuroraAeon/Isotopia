@@ -2,7 +2,8 @@ import { useState } from 'react'
 import { Check, Download, Copy, Pause, Play, RotateCcw, Square } from 'lucide-react'
 import { layouts, defaults, type Shape } from '../mesh/model.ts'
 import { palettes, type Look, type Ride } from '../view/style.ts'
-import { Group, Icon, Slider, Toggle, type T } from './Controls.tsx'
+import { computeTransitionSchedule, transitionProfileFor } from '../view/particles.ts'
+import { Group, Icon, Slider, SpeedSlider, Toggle, type T } from './Controls.tsx'
 import type { Geometry } from '../mesh/buffers.ts'
 
 const layoutMeta: Record<typeof layouts[number], { zh: string; tagEn: string; tagZh: string }> = {
@@ -57,7 +58,14 @@ export function ShapePanel({ t, s, set, g }: { t: T; s: Shape; set: (p: Partial<
   )
 }
 
-export function Display({ l, set, t, cpu }: { l: Look; set: (p: Partial<Look>) => void; t: T; cpu: boolean }) {
+export function Display({ l, set, t, cpu, previewTransition, canPreview, reducedMotion }: {
+  l: Look; set: (p: Partial<Look>) => void; t: T; cpu: boolean
+  previewTransition: () => void; canPreview: boolean; reducedMotion: boolean
+}) {
+  const timing = { enabled: l.transitions, dissolveSpeed: l.dissolveSpeed, flightSpeed: l.flightSpeed, settleSpeed: l.settleSpeed }
+  const knotProfile = transitionProfileFor('knot-switch', timing)
+  const knotSchedule = computeTransitionSchedule(knotProfile, 1)
+  const transitionsDefault = l.transitions && l.dissolveSpeed === 1 && l.flightSpeed === 1 && l.settleSpeed === 1
   return (
     <>
       <Group title={t('Material', '材质')}>
@@ -95,6 +103,59 @@ export function Display({ l, set, t, cpu }: { l: Look; set: (p: Partial<Look>) =
         )}
         <Toggle label={t('Two-sided color', '区分正反面')} checked={l.twoSided} change={twoSided => set({ twoSided })} />
         <Toggle label={t('Color by component', '分量着色')} checked={l.colors} change={colors => set({ colors })} />
+      </Group>
+      <Group
+        title={t('Transitions', '过渡动画')}
+        side={
+          <div className="row transition-actions">
+            <button type="button" className="text" disabled={!canPreview} onClick={previewTransition}>
+              <Play />{t('Preview', '预览')}
+            </button>
+            <button
+              type="button"
+              className="text"
+              disabled={transitionsDefault}
+              onClick={() => set({ transitions: true, dissolveSpeed: 1, flightSpeed: 1, settleSpeed: 1 })}
+            >
+              {t('Reset', '重置')}
+            </button>
+          </div>
+        }
+      >
+        <Toggle
+          label={t('Particle transitions', '粒子过渡动画')}
+          checked={l.transitions}
+          disabled={reducedMotion}
+          change={transitions => set({ transitions })}
+        />
+        <SpeedSlider
+          label={t('Dissolve', '虚化速度')}
+          value={l.dissolveSpeed}
+          disabled={!l.transitions || reducedMotion}
+          detail={`${knotProfile.meshFadeOutSeconds.toFixed(2)}s`}
+          change={dissolveSpeed => set({ dissolveSpeed })}
+        />
+        <SpeedSlider
+          label={t('Flight', '飞行速度')}
+          value={l.flightSpeed}
+          disabled={!l.transitions || reducedMotion}
+          detail={`${knotProfile.flightSeconds.toFixed(2)}s`}
+          change={flightSpeed => set({ flightSpeed })}
+        />
+        <SpeedSlider
+          label={t('Solidify', '实化速度')}
+          value={l.settleSpeed}
+          disabled={!l.transitions || reducedMotion}
+          detail={`${knotProfile.settleSeconds.toFixed(2)}s`}
+          change={settleSpeed => set({ settleSpeed })}
+        />
+        <p className="micro">
+          {reducedMotion
+            ? t('Paused by system reduced-motion setting.', '已随系统“减弱动态效果”设置暂停。')
+            : !l.transitions
+              ? t('Instant switch · particle transitions off.', '即时切换 · 粒子过渡已关闭。')
+              : `${t('Knot switch ≈ ', '切换纽结 ≈ ')}${knotSchedule.totalMorphToIdle.toFixed(2)}s · ${t('Dissolve ', '虚化 ')}${knotProfile.meshFadeOutSeconds.toFixed(2)}s · ${t('Flight ', '飞行 ')}${knotProfile.flightSeconds.toFixed(2)}s · ${t('Solidify ', '实化 ')}${knotProfile.settleSeconds.toFixed(2)}s`}
+        </p>
       </Group>
       <Group title={t('View', '视图')}>
         <Toggle label={t('Grid', '背景点阵')} checked={l.grid} change={grid => set({ grid })} />

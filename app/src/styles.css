@@ -739,6 +739,21 @@ main {
   margin-inline-end: -.375rem;
 }
 
+.group-heading .transition-actions {
+  gap: .25rem;
+  margin-inline-end: -.375rem;
+}
+
+.group-heading .transition-actions .text {
+  margin-inline-end: 0;
+}
+
+.micro {
+  font-size: .82rem;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
 h3 {
   font: 720 1.02rem/1.4 var(--body);
   letter-spacing: -.01em;

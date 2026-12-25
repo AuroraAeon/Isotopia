@@ -119,12 +119,17 @@ export function readProject(input: string): Project {
     resolution: [1, 4, 1], smooth: [0, 8, 1], refine: [0, 3, 1], repulsion: [0, 3],
     opacity: [.1, 1], gloss: [0, 1], thickness: [.25, 2], focal: [18, 60],
     light: [-180, 180], texture: [0, 3, 1], textureScale: [1, 30],
+    dissolveSpeed: [.25, 4], flightSpeed: [.25, 4], settleSpeed: [.25, 4],
   }
-  function read<T extends Shape | Look>(obj: unknown, template: T): T {
+  const optionalLookKeys = new Set(['transitions', 'dissolveSpeed', 'flightSpeed', 'settleSpeed'])
+  function read<T extends Shape | Look>(obj: unknown, template: T, optional?: Set<string>): T {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return reject()
     const record = obj as Record<string, unknown>
     const values = Object.entries(template).map(([k, v]) => {
-      if (!Object.hasOwn(record, k)) return reject()
+      if (!Object.hasOwn(record, k)) {
+        if (optional?.has(k)) return [k, v]
+        return reject()
+      }
       const val = record[k]
       if (typeof val !== typeof v) return reject()
       if (typeof val === 'string' && (k === 'layout' ? !layouts.some(x => x === val) : !/^#[a-f0-9]{6}$/i.test(val))) return reject()
@@ -136,7 +141,7 @@ export function readProject(input: string): Project {
     })
     return Object.fromEntries(values) as T
   }
-  const look = read(data.look, initialLook)
+  const look = read(data.look, initialLook, optionalLookKeys)
   const shape = read(data.shape, defaults)
   if (!look.surface && !look.boundary && !look.wire) return reject()
   return { version: 1, raw: data.raw, reduced: data.reduced && !!b.generators, look, shape }

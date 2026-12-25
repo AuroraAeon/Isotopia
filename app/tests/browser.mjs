@@ -215,7 +215,86 @@ try {
   })
   assert.equal(nonTriggerViolated, false, 'ShapePanel slider and Display toggle must not trigger particle transition')
   assert.deepEqual(await getTransition(page), { state: 'idle', reason: 'none', seq: seqBeforeNonTrigger })
+
+  // 1b-2. Display -> Transitions controls: sliders do not trigger transitions, Preview runs full cycle, fast vs slow timing, off-toggle instant switch, and Reset
+  const transGroup = page.locator('section.group', { has: page.getByRole('heading', { name: 'Transitions' }) })
+  const dissolveInput = transGroup.locator('label.slider', { hasText: 'Dissolve' }).locator('input[type="range"]')
+  const flightInput = transGroup.locator('label.slider', { hasText: 'Flight' }).locator('input[type="range"]')
+  const solidifyInput = transGroup.locator('label.slider', { hasText: 'Solidify' }).locator('input[type="range"]')
+  const readout = transGroup.locator('p.micro')
+  const previewBtn = transGroup.getByRole('button', { name: 'Preview' })
+  const resetTransBtn = transGroup.getByRole('button', { name: 'Reset' })
+  const transToggle = transGroup.getByLabel('Particle transitions')
+
+  const readoutBefore = await readout.innerText()
+  const seqBeforeSliders = (await getTransition(page)).seq
+  await dissolveInput.fill('-1')
+  await solidifyInput.fill('1')
+  await page.waitForTimeout(150)
+  const readoutAfter = await readout.innerText()
+  assert.notEqual(readoutAfter, readoutBefore, 'Transition speed sliders must update live timing readout')
+  assert.deepEqual(await getTransition(page), { state: 'idle', reason: 'none', seq: seqBeforeSliders })
+
+  // Preview runs a full knot-switch transition cycle
+  await verifyTransitionCycle(page, () => previewBtn.click(), { expectedReason: 'knot-switch' })
+
+  // Compare actual cycle time: fast (4x all) vs slow (0.25x dissolve & solidify, 4x flight)
+  await dissolveInput.fill('2')
+  await flightInput.fill('2')
+  await solidifyInput.fill('2')
+  const fastStart = Date.now()
+  await verifyTransitionCycle(page, () => previewBtn.click(), { expectedReason: 'knot-switch' })
+  const fastMs = Date.now() - fastStart
+
+  await dissolveInput.fill('-2')
+  await flightInput.fill('2')
+  await solidifyInput.fill('-2')
+  const slowStart = Date.now()
+  await verifyTransitionCycle(page, () => previewBtn.click(), { expectedReason: 'knot-switch', timeout: 20000 })
+  const slowMs = Date.now() - slowStart
+  assert.ok(slowMs > fastMs + 600, `Expected slow (${slowMs}ms) > fast (${fastMs}ms) + 600ms`)
+
+  // Toggling Particle transitions off settles knot switch instantaneously without flight
+  await transToggle.click()
+  assert.match(await readout.innerText(), /transitions off/i)
+  const seqBeforeDisabled = (await getTransition(page)).seq
+  await page.evaluate(() => {
+    const vp = document.querySelector('.viewport')
+    window.__disabledSawFlight = false
+    window.__disabledObserver = new MutationObserver(() => {
+      const st = vp.dataset.transitionState
+      if (st === 'dissolving' || st === 'morphing') window.__disabledSawFlight = true
+    })
+    window.__disabledObserver.observe(vp, { attributes: true, attributeFilter: ['data-transition-state'] })
+  })
   await page.locator('#tab0').click()
+  await page.locator('.examples button[title="AAAAA"]').click()
+  await page.waitForFunction(() => {
+    const dds = [...document.querySelectorAll('.metrics dd')].map((x) => x.textContent)
+    return dds.join(',') === '2,5,1,2'
+  }, undefined, { timeout: 3000 })
+  await waitForIdle(page, 1000)
+  const disabledSawFlight = await page.evaluate(() => {
+    window.__disabledObserver?.disconnect()
+    delete window.__disabledObserver
+    return window.__disabledSawFlight
+  })
+  assert.equal(disabledSawFlight, false, 'Disabled transitions toggle must settle instantaneously')
+  assert.deepEqual(await getTransition(page), { state: 'idle', reason: 'none', seq: seqBeforeDisabled })
+
+  // Reset restores defaults (enabled + 1x outputs) and switch back to Figure eight
+  await page.locator('#tab2').click()
+  await resetTransBtn.click()
+  assert.equal(await transToggle.isChecked(), true)
+  assert.equal(await transGroup.locator('label.slider', { hasText: 'Dissolve' }).locator('output').innerText(), '1×')
+  assert.equal(await transGroup.locator('label.slider', { hasText: 'Flight' }).locator('output').innerText(), '1×')
+  assert.equal(await transGroup.locator('label.slider', { hasText: 'Solidify' }).locator('output').innerText(), '1×')
+  await page.locator('#tab0').click()
+  await verifyTransitionCycle(
+    page,
+    () => page.locator('.examples button[title="AbAb"]').click(),
+    { expectedReason: 'knot-switch', expectedMetrics: ['3', '4', '1', '1'] },
+  )
 
   // 1c. R2 (Knot Switch): Examples preset button + 249-knot Library modal
   await verifyTransitionCycle(

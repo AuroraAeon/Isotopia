@@ -7,16 +7,25 @@ import { build, defaults } from '../src/mesh/model.ts'
 import { buffers } from '../src/mesh/buffers.ts'
 import { initialLook } from '../src/view/style.ts'
 import {
+  DEFAULT_TRANSITION_TIMING,
   PARTICLE_BUDGET_CPU,
   PARTICLE_BUDGET_GPU,
+  TRANSITION_SPEED_MAX,
+  TRANSITION_SPEED_MIN,
   captureFlightSnapshot,
+  computeTransitionSchedule,
   createParticleSeeds,
   evalParticleFlight,
+  exponentFromSpeed,
   hexRgb,
   isLightGround,
   legibleColor,
+  permuteParticleField,
   sampleKnotField,
+  sanitizeTransitionSpeed,
+  sanitizeTransitionTiming,
   selectStratifiedIndices,
+  speedFromExponent,
   transitionProfileFor,
 } from '../src/view/particles.ts'
 
@@ -573,4 +582,107 @@ test('captureFlightSnapshot: mid-flight accuracy, alias-safety (target === from)
       assert.ok(Math.abs(out8[4 + k] - fC.col[o + k]) < 1e-5, `retargeted end col[${k}] mismatch at ${i}`)
     }
   }
+})
+
+test('transition speed helpers: clamping, log2 monotonicity, profile scaling, schedule invariants, and preview permutation', () => {
+  assert.equal(TRANSITION_SPEED_MIN, 0.25)
+  assert.equal(TRANSITION_SPEED_MAX, 4)
+
+  // sanitizeTransitionSpeed & sanitizeTransitionTiming
+  assert.equal(sanitizeTransitionSpeed(NaN), 1)
+  assert.equal(sanitizeTransitionSpeed(Infinity, 1.5), 1.5)
+  assert.equal(sanitizeTransitionSpeed('2'), 1)
+  assert.equal(sanitizeTransitionSpeed(0.01), 0.25)
+  assert.equal(sanitizeTransitionSpeed(99), 4)
+  assert.equal(sanitizeTransitionSpeed(1.5), 1.5)
+
+  assert.deepEqual(sanitizeTransitionTiming(), DEFAULT_TRANSITION_TIMING)
+  assert.deepEqual(
+    sanitizeTransitionTiming({ enabled: false, dissolveSpeed: 0.1, flightSpeed: 10, settleSpeed: NaN }),
+    { enabled: false, dissolveSpeed: 0.25, flightSpeed: 4, settleSpeed: 1 },
+  )
+
+  // Exact landmarks and strict monotonicity across [-2, 2] step 0.1
+  assert.equal(speedFromExponent(-2), 0.25)
+  assert.equal(speedFromExponent(-1), 0.5)
+  assert.equal(speedFromExponent(0), 1)
+  assert.equal(speedFromExponent(1), 2)
+  assert.equal(speedFromExponent(2), 4)
+  assert.equal(speedFromExponent(-99), 0.25)
+  assert.equal(speedFromExponent(99), 4)
+  assert.equal(speedFromExponent(NaN), 1)
+  assert.ok(Math.abs(exponentFromSpeed(0.25) + 2) < 1e-9)
+  assert.ok(Math.abs(exponentFromSpeed(1)) < 1e-9)
+  assert.ok(Math.abs(exponentFromSpeed(4) - 2) < 1e-9)
+
+  let prev = 0
+  for (let i = -20; i <= 20; i++) {
+    const val = speedFromExponent(i / 10)
+    assert.ok(val > prev, `speedFromExponent(${i / 10}) = ${val} must exceed ${prev}`)
+    prev = val
+  }
+
+  // transitionProfileFor with custom speeds and enabled=false
+  const base = transitionProfileFor('knot-switch')
+  const custom = transitionProfileFor('knot-switch', {
+    enabled: true,
+    dissolveSpeed: 0.5,
+    flightSpeed: 2,
+    settleSpeed: 4,
+  })
+  assert.ok(Math.abs(custom.dissolveSeconds - base.dissolveSeconds * 2) < 1e-9)
+  assert.ok(Math.abs(custom.meshFadeOutSeconds - base.meshFadeOutSeconds * 2) < 1e-9)
+  assert.ok(Math.abs(custom.flightSeconds - base.flightSeconds / 2) < 1e-9)
+  assert.ok(Math.abs(custom.staggerSeconds - base.staggerSeconds / 2) < 1e-9)
+  assert.ok(Math.abs(custom.settleSeconds - base.settleSeconds / 4) < 1e-9)
+  assert.equal(custom.swirl, base.swirl)
+
+  assert.deepEqual(
+    transitionProfileFor('knot-switch', { enabled: false }),
+    transitionProfileFor('none'),
+  )
+
+  // computeTransitionSchedule invariants across extreme speed combinations
+  const combos = [
+    { enabled: true, dissolveSpeed: 0.25, flightSpeed: 4, settleSpeed: 4 },
+    { enabled: true, dissolveSpeed: 4, flightSpeed: 4, settleSpeed: 0.25 },
+    { enabled: true, dissolveSpeed: 0.25, flightSpeed: 0.25, settleSpeed: 0.25 },
+    { enabled: true, dissolveSpeed: 4, flightSpeed: 0.25, settleSpeed: 4 },
+    { enabled: true, dissolveSpeed: 1, flightSpeed: 1, settleSpeed: 1 },
+  ]
+  for (const timing of combos) {
+    const prof = transitionProfileFor('knot-switch', timing)
+    for (const alpha of [0, 0.5, 1]) {
+      const sch = computeTransitionSchedule(prof, alpha)
+      for (const [k, v] of Object.entries(sch)) {
+        assert.ok(Number.isFinite(v) && v >= 0, `${k} must be finite >= 0, got ${v}`)
+      }
+      assert.ok(sch.settleStart >= sch.dissolveTail - 1e-9, 'settleStart >= dissolveTail')
+      assert.ok(sch.totalMorphToIdle > 0, 'totalMorphToIdle > 0')
+      const overlap = sch.flightDelay + sch.flightSpan - sch.settleStart
+      assert.ok(overlap <= 0.16 + 1e-9, `settleOverlap ${overlap} exceeded 0.16s`)
+      if (alpha === 0) {
+        assert.equal(sch.dissolveTail, 0)
+        assert.equal(sch.flightDelay, 0)
+      }
+    }
+  }
+
+  // permuteParticleField preserves multiset while producing non-zero displacement
+  const seeds = createParticleSeeds(200)
+  const src = sampleKnotField(makeGeometry('AAA'), initialLook, 200, seeds)
+  const perm = permuteParticleField(src)
+  assert.equal(perm.count, src.count)
+  assert.equal(perm.boundingRadius, src.boundingRadius)
+  let moved = 0
+  for (let i = 0; i < src.count; i++) {
+    const o = i * 4
+    if (Math.hypot(perm.pos[o] - src.pos[o], perm.pos[o + 1] - src.pos[o + 1], perm.pos[o + 2] - src.pos[o + 2]) > 1e-4) {
+      moved++
+    }
+  }
+  assert.ok(moved > src.count * 0.9, `expected >90% particles displaced by permutation, got ${moved}/${src.count}`)
+  const sortKeys = (f) =>
+    Array.from({ length: f.count }, (_, i) => `${f.pos[i * 4].toFixed(5)},${f.pos[i * 4 + 1].toFixed(5)},${f.pos[i * 4 + 2].toFixed(5)},${f.col[i * 4].toFixed(5)}`).sort()
+  assert.deepEqual(sortKeys(perm), sortKeys(src))
 })

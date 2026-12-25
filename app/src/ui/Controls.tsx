@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, type ButtonHTMLAttributes, type ReactNode 
 import { ArrowLeftRight, Check, ChevronLeft, ChevronRight, Search, X } from 'lucide-react'
 import { knots, knotId, torus } from './data.ts'
 import { letter, type Braid, type Ribbon } from '../math/braid.ts'
+import { exponentFromSpeed, speedFromExponent } from '../view/particles.ts'
 
 export type T = (en: string, zh: string) => string
 
@@ -62,6 +63,34 @@ export function Slider({ label, value, change, min = 0, max = 1, step = .05, suf
         style={{ backgroundSize: (100 * (value - min) / (max - min)) + '% 100%' }}
       />
       <output>{Number(value.toFixed(2))}{suffix}</output>
+    </label>
+  )
+}
+
+export function SpeedSlider({ label, value, change, disabled = false, detail }: {
+  label: string; value: number; change: (v: number) => void; disabled?: boolean; detail?: string
+}) {
+  const exp = exponentFromSpeed(value)
+  const display = Number(value.toFixed(2)) + '×'
+  const reset = () => { if (!disabled && value !== 1) change(1) }
+  const hint = detail ? display + ' (' + detail + ')' : display
+  return (
+    <label className="slider">
+      <span>{label}</span>
+      <input
+        type="range"
+        min={-2}
+        max={2}
+        step={0.1}
+        disabled={disabled}
+        value={exp}
+        aria-valuetext={hint}
+        title={hint}
+        onChange={e => change(speedFromExponent(e.target.valueAsNumber))}
+        onDoubleClick={reset}
+        style={{ backgroundSize: (100 * (exp + 2) / 4) + '% 100%' }}
+      />
+      <output title={hint} onDoubleClick={reset}>{display}</output>
     </label>
   )
 }

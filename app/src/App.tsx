@@ -98,6 +98,9 @@ export default function App() {
   const [interactedBraid, setInteractedBraid] = useState(false)
   const [blurredBraid, setBlurredBraid] = useState(false)
   const [liveError, setLiveError] = useState('')
+  const [reducedMotion, setReducedMotion] = useState(() =>
+    typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches,
+  )
 
   const file = useRef<HTMLInputElement>(null)
   const host = useRef<HTMLDivElement>(null)
@@ -314,9 +317,13 @@ export default function App() {
 
   useEffect(() => {
     const m = matchMedia('(prefers-reduced-motion: reduce)')
-    const pause = () => { if (m.matches) { setSpin(false); ride(still) } }
-    m.addEventListener('change', pause)
-    return () => { clearTimeout(noteTimer.current); m.removeEventListener('change', pause) }
+    const sync = () => {
+      setReducedMotion(m.matches)
+      if (m.matches) { setSpin(false); ride(still) }
+    }
+    sync()
+    m.addEventListener('change', sync)
+    return () => { clearTimeout(noteTimer.current); m.removeEventListener('change', sync) }
   }, [])
 
   const fileName = 'isotopia-' + (entry?.id ?? (b?.word || 'unknot').slice(0, 45).replace(':', '-'))
@@ -651,7 +658,17 @@ export default function App() {
               </>
             )}
             {tab === 1 && <ShapePanel s={s} set={setShape} g={g} t={t} />}
-            {tab === 2 && <Display l={l} set={setLook} t={t} cpu={engine === 'CPU'} />}
+            {tab === 2 && (
+              <Display
+                l={l}
+                set={setLook}
+                t={t}
+                cpu={engine === 'CPU'}
+                previewTransition={() => ref.current?.previewTransition()}
+                canPreview={previewReady && l.transitions && !reducedMotion}
+                reducedMotion={reducedMotion}
+              />
+            )}
             {tab === 3 && (b
               ? <MathPanel b={b} t={t} inv={inv.result} problem={inv.error} retry={inv.retry} reduced={reduced} change={() => { pendingReasonRef.current = 'reduction-toggle'; change({ reduced: !reduced }) }} built={built} fileName={fileName} />
               : <button type="button" className="outline" onClick={() => goTab(0)}>{t('Edit braid', '编辑辫词')}</button>)}

@@ -286,6 +286,45 @@ test('readProject rejects malformed, oversized, out-of-range, and prototype-poll
   delete missingKeyLook.front
   assert.throws(() => readProject(JSON.stringify({ ...example, look: missingKeyLook })))
   assert.throws(() => readProject('{"version":1,"raw":"AbAb","reduced":false,"look":{"__proto__":{"front":"#123456"}},"shape":' + JSON.stringify(example.shape) + '}'))
+
+  // Backward compatibility: v0.2/v0.3 projects missing optional transition fields fill defaults
+  const legacyLook = { ...example.look }
+  delete legacyLook.transitions
+  delete legacyLook.dissolveSpeed
+  delete legacyLook.flightSpeed
+  delete legacyLook.settleSpeed
+  const loadedLegacy = readProject(JSON.stringify({ ...example, look: legacyLook }))
+  assert.equal(loadedLegacy.look.transitions, true)
+  assert.equal(loadedLegacy.look.dissolveSpeed, 1)
+  assert.equal(loadedLegacy.look.flightSpeed, 1)
+  assert.equal(loadedLegacy.look.settleSpeed, 1)
+
+  // Custom valid transition settings round-trip cleanly
+  const customLook = { ...example.look, transitions: false, dissolveSpeed: 0.25, flightSpeed: 2, settleSpeed: 4 }
+  const loadedCustom = readProject(JSON.stringify({ ...example, look: customLook }))
+  assert.equal(loadedCustom.look.transitions, false)
+  assert.equal(loadedCustom.look.dissolveSpeed, 0.25)
+  assert.equal(loadedCustom.look.flightSpeed, 2)
+  assert.equal(loadedCustom.look.settleSpeed, 4)
+
+  // Invalid/out-of-range optional transition fields are strictly rejected
+  for (const patch of [
+    { dissolveSpeed: 0 },
+    { dissolveSpeed: 5 },
+    { flightSpeed: 0.1 },
+    { settleSpeed: -1 },
+    { transitions: 'yes' },
+  ]) {
+    assert.throws(() => readProject(JSON.stringify({ ...example, look: { ...example.look, ...patch } })))
+  }
+
+  // Prototype-injected optional transition keys are ignored and default values restored
+  const protoOptional = '{"version":1,"raw":"AbAb","reduced":false,"look":' +
+    JSON.stringify(legacyLook).slice(0, -1) + ',"__proto__":{"dissolveSpeed":99,"transitions":false}},"shape":' +
+    JSON.stringify(example.shape) + '}'
+  const loadedProtoOptional = readProject(protoOptional)
+  assert.equal(loadedProtoOptional.look.transitions, true)
+  assert.equal(loadedProtoOptional.look.dissolveSpeed, 1)
 })
 
 test('torus() bounds and parse() extreme/invalid inputs including exact character offsets', () => {
