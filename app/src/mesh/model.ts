@@ -34,9 +34,10 @@ export function build(s:Surface,opts:Shape=defaults):Model {
   const fan=layout==='Fan'||layout==='Petals', domed=layout==='Domes'||layout==='Petals'
   const gap=(domed?1.65:layout==='Circular braid'?.66:1.38)*height
   const slot=tau/Math.max(m,3), phase=(m===4?Math.PI/4:0)
-  const half=Math.min(.46*slot,.33*gap,.68,slot*.32*width)
-  const portHalf=half+Math.min(half*.28,Math.max(0,(slot*.5-half)*.45))
-  const bulge=(layout==='Circular braid'?.48:layout==='Ribbon'?.68:1.06)*bow
+  const slotCap=slot*(.28+.10*Math.min(1,3/Math.max(m,3)))
+  const half=Math.min(slotCap,.31*gap,.62,slot*.27*width)
+  const portHalf=half+Math.min(half*.22,Math.max(0,(slotCap-half)*.5))
+  const bulge=(layout==='Circular braid'?.46:layout==='Ribbon'?.64:.92)*bow
   const incident:number[][]=Array.from({length:n},()=>[])
   for(let k=0;k<m;k++) {
     incident[bands[k].i-1].push(2*k)
@@ -74,67 +75,91 @@ export function build(s:Surface,opts:Shape=defaults):Model {
   while(q>1&&estimate(q)>maxFaces)q--
   const {cols,rings,stepMul}=makeDims(q)
   const angles=(k:number)=>phase+tau*k/Math.max(1,m)
-  const sz=layout==='Ribbon'?.32:.45
+  const sz=layout==='Ribbon'?.36:.48
 
-  // Local angular clearance per port on its incident disk, then per-band port & helicoidal tilt parameters.
+  // Local angular clearance per port on its incident disk, guaranteeing >= 38% gap breathing room for smooth U-turns.
   const portLocalHalf=new Float64Array(2*m)
+  const portGapNext=new Float64Array(2*m)
   for(let d=0;d<n;d++){
     const row=incident[d], rl=row.length
     if(!rl)continue
     for(let l=0;l<rl;l++){
       const port=row[l]
       if(rl===1){
-        portLocalHalf[port]=.58
+        portLocalHalf[port]=.54
+        portGapNext[port]=tau
       }else{
         const prevPort=row[l===0?rl-1:l-1], nextPort=row[l+1<rl?l+1:0]
         const a=angles(port>>1), prevAng=angles(prevPort>>1), nextAng=angles(nextPort>>1)
         const gapPrev=a-prevAng+(l===0?tau:0)
         const gapNext=nextAng-a+(l===rl-1?tau:0)
-        portLocalHalf[port]=Math.min(.58,.24*Math.min(gapPrev,gapNext))
+        portGapNext[port]=gapNext
+        portLocalHalf[port]=Math.min(.54,.30*Math.min(gapPrev,gapNext))
       }
     }
   }
 
   const bHalfWidth=new Float64Array(m), bArch=new Float64Array(m), bSteps=new Int32Array(m)
   const bWSeam=new Float64Array(2*m), bThetaW=new Float64Array(2*m), bRSeam=new Float64Array(2*m)
-  const bZSeam=new Float64Array(2*m), bSlope=new Float64Array(2*m), bAlpha=new Float64Array(2*m), bTiltShare=new Float64Array(2*m)
-  let tube=Math.max(1e-4,Math.min(.039,.205*half,.22*Math.max(.0001,slot-2*half)))
+  const bZSeam=new Float64Array(2*m), bSlope=new Float64Array(2*m), bTiltShare=new Float64Array(2*m)
+  let tube=Math.max(1e-4,Math.min(.038,.21*half,.22*Math.max(.0001,slot-2*half)))
 
-  const tiltCap=layout==='Circular braid'||layout==='Ribbon'?0:.155
+  const tiltCap=layout==='Circular braid'||layout==='Ribbon'?0:.15
   for(let k=0;k<m;k++){
     const {i,j,twist}=bands[k], absT=Math.abs(twist)
     const widthCap=absT===1&&layout!=='Circular braid'&&layout!=='Ribbon'
-      ?Math.min(.33*gap,.35*bulge,.45)
-      :Math.min(.29*gap,.32*bulge,.42)/Math.sqrt(absT)
-    const halfWidthK=Math.min(Math.sin(half),widthCap)
-    const archK=Math.max(bulge,halfWidthK*1.72,j-i>1?.94+.14*Math.min(4,j-i-1):0)
+      ?Math.min(.30*gap,.34*bulge,.40)
+      :Math.min(.27*gap,.30*bulge,.38)/Math.sqrt(absT)
+    const localCap=Math.min(portLocalHalf[2*k],portLocalHalf[2*k+1])
+    const halfWidthK=Math.min(Math.sin(Math.min(half,localCap*1.05)),widthCap)
+    let archK=Math.max(bulge,halfWidthK*1.75,j-i>1?.88+.16*Math.min(6,j-i-1):0)
     const stepsK=stepMul*absT+2*(j-i-1)
-    bHalfWidth[k]=halfWidthK; bArch[k]=archK; bSteps[k]=stepsK
     const spanZ=Math.abs(levels[i-1]-levels[j-1]), dRout=Math.PI*archK
-    const tanPsi0=Math.min(.50,(sz*spanZ)/Math.max(1e-4,dRout))
+    const tanPsi0=Math.min(.48,(sz*spanZ)/Math.max(1e-4,dRout))
     const useCat=absT===1&&layout!=='Circular braid'
     for(let end=0;end<2;end++){
       const pIdx=2*k+end, d=end===0?i-1:j-1, rDisk=baseR(d)
-      const wBase=Math.min(rDisk*Math.sin(portHalf),halfWidthK*1.10)
-      const wSeam=useCat?Math.max(wBase,Math.min(rDisk*Math.sin(portLocalHalf[pIdx]),halfWidthK*1.26,.38*rDisk)):wBase
-      const thetaW=Math.asin(Math.min(.85,Math.max(1e-4,wSeam/rDisk)))
-      const rFlare=Math.min(.07*rDisk,.155*archK)
+      const maxLocalW=rDisk*Math.sin(portLocalHalf[pIdx])
+      const wBase=Math.min(rDisk*Math.sin(portHalf),maxLocalW,halfWidthK*1.08)
+      const wSeam=useCat?Math.max(wBase,Math.min(maxLocalW,halfWidthK*1.18,.35*rDisk)):wBase
+      const thetaW=Math.asin(Math.min(.82,Math.max(1e-4,wSeam/rDisk)))
+      const tiltS=absT===1?Math.min(tiltCap,.32*portLocalHalf[pIdx]):0
+      const rFlare=Math.max(Math.min(.065*rDisk,.14*archK),wSeam*Math.sin(Math.PI*tiltS)+.02*rDisk)
       const rSeam=rDisk*Math.cos(thetaW)+rFlare
-      const dzMag=Math.min(.105*gap,(rSeam*tanPsi0)/3)
+      const dzMag=Math.min(.10*gap,(rSeam*tanPsi0)/3)
       const sigmaZ=end===0?-1:1
       bWSeam[pIdx]=wSeam; bThetaW[pIdx]=thetaW; bRSeam[pIdx]=rSeam; bZSeam[pIdx]=levels[d]+sigmaZ*dzMag
-      bTiltShare[pIdx]=absT===1?Math.min(tiltCap,.34*portLocalHalf[pIdx]):0
-      bAlpha[pIdx]=Math.atan2(wSeam*Math.cos(Math.PI*bTiltShare[pIdx]),rSeam)
+      bTiltShare[pIdx]=tiltS
     }
-    const dZout=sz*Math.abs(bZSeam[2*k+1]-bZSeam[2*k]), slopeRatio=dZout/Math.max(1e-8,dRout)
+    // Analytically size archK so cross-disk bands clear all intermediate disks smoothly without staircase clamps.
+    if(j-i>1){
+      const R0=bRSeam[2*k], R1=bRSeam[2*k+1], Z0=bZSeam[2*k], Z1=bZSeam[2*k+1]
+      for(let d=i;d<j-1;d++){
+        const frac=Math.max(.08,Math.min(.92,(Z0-levels[d])/Math.max(1e-6,Z0-Z1)))
+        // Invert z(u) = Z0 + (Z1-Z0)*(sz*u + (1-sz)*vary(u)) with 3 Newton steps
+        let uD=frac
+        for(let it=0;it<3;it++){
+          const fU=sz*uD+(1-sz)*.5*(1-Math.cos(Math.PI*uD))-frac
+          const dfU=sz+(1-sz)*.5*Math.PI*Math.sin(Math.PI*uD)
+          uD=Math.max(.06,Math.min(.94,uD-fU/Math.max(1e-4,dfU)))
+        }
+        const varyD=.5*(1-Math.cos(Math.PI*uD)), sinD=Math.max(.22,Math.sin(Math.PI*uD))
+        const needR=baseR(d)*1.12+halfWidthK+.075
+        const reqArch=(needR-(R0+(R1-R0)*varyD))/sinD
+        if(reqArch>archK)archK=reqArch
+      }
+    }
+    bHalfWidth[k]=halfWidthK; bArch[k]=archK; bSteps[k]=stepsK
+    const dZout=sz*Math.abs(bZSeam[2*k+1]-bZSeam[2*k]), slopeRatio=dZout/Math.max(1e-8,Math.PI*archK)
     bSlope[2*k]=-bRSeam[2*k]*slopeRatio; bSlope[2*k+1]=bRSeam[2*k+1]*slopeRatio
     tube=Math.max(1e-4,Math.min(tube,.20*halfWidthK*(1-Math.max(0,taper)),.155*gap/absT))
   }
 
   const h=(domed?.38:layout==='Drum'?.14:layout==='Ribbon'?0:.075)*gap
-  const waistFactor=layout==='Circular braid'?0:layout==='Drum'?.14:layout==='Ribbon'?.18:(domed||fan)?.24:.36
+  const waistFactor=layout==='Circular braid'?0:layout==='Drum'?.14:layout==='Ribbon'?.18:(domed||fan)?.24:.34
 
-  // Unified evaluator ensures exact agreement between port joints, interior band rows, and C1 rim tangents.
+  // Singularity-free C2 band evaluator: regularized meridian ruling prevents inner-edge swallowtail cusps
+  // at u=0.5, and zero-derivative port width/twist blending guarantees exact C1 port tangents.
   const evalBand=(k:number,u:number,xi:number):[number,number,number]=>{
     const {i,j,twist}=bands[k], absT=Math.abs(twist)
     const a=angles(k), co=Math.cos(a), si=Math.sin(a)
@@ -146,37 +171,42 @@ export function build(s:Surface,opts:Shape=defaults):Model {
     let phi:number
     if(absT===1){
       const d0=bTiltShare[p0], d1=bTiltShare[p1]
-      if(d0===0&&d1===0) phi=Math.PI*twist*(u-(.38*Math.sin(tau*u)+.16*Math.sin(2*tau*u))/tau)
-      else phi=Math.PI*twist*(d0+Math.max(.1,1-d0-d1)*(.56*u+.44*vary))
+      phi=Math.PI*twist*(d0+Math.max(.1,1-d0-d1)*vary)
     }else{
-      phi=Math.PI*twist*(u-(.5*Math.sin(tau*u)+.25*Math.sin(2*tau*u))/tau)
+      phi=Math.PI*twist*(u-Math.sin(tau*u)/(1.35*tau))
     }
     const z=Z0+(Z1-Z0)*(sz*u+(1-sz)*vary)
     let r=R0+(R1-R0)*vary+arch*hump
     const run=arch*cosA+(R1-R0)*.5*hump
     const fall=(Z0-Z1)*(sz/Math.PI+(1-sz)*.5*hump)
-    const length=Math.max(1e-12,Math.hypot(run,fall)), sn=Math.sin(phi)/length
-    const wr=fall*sn, wz=run*sn, wt=Math.cos(phi)
-    let w:number
-    if(absT===1&&layout!=='Circular braid'){
-      const omU=1-u, omU2=omU*omU, u2=u*u
-      w=halfWidthK*(1-taper*hump*hump)+(wSeam0-halfWidthK)*(omU2*omU2)+(wSeam1-halfWidthK)*(u2*u2)
-    }else{
-      const wBlend=hump*hump, wEnd=wSeam0*(1-vary)+wSeam1*vary
-      w=(wEnd*(1-wBlend)+halfWidthK*wBlend)*(1-taper*wBlend)
-    }
+    const runReg=.50*run
+    const fallSign=Z0>=Z1?1:-1
+    const fallReg=fallSign*Math.hypot(fall,.72*arch*hump)
+    const length=Math.max(1e-12,Math.hypot(runReg,fallReg)), sn=Math.sin(phi)/length
+    const wr=fallReg*sn, wz=runReg*sn, wt=Math.cos(phi)
+    const wBlend=hump*hump, wEnd=wSeam0*(1-vary)+wSeam1*vary
+    const w=(wEnd*(1-wBlend)+halfWidthK*wBlend)*(1-taper*wBlend)
     const rBaseDisk=r0+(r1-r0)*vary, thetaW=thetaW0+(thetaW1-thetaW0)*vary
-    const minClear=rBaseDisk*Math.cos(thetaW)+w*Math.abs(wr)+(domed?.025:.008)*hump
-    if(u>0&&u<1&&r<minClear)r=minClear
-    if(u>0&&u<1&&j-i>1){
-      const reach=Math.min(gap*.9,gap*.55+w+h)
-      for(let d=i;d<j-1;d++){
-        const dz=Math.abs(z-levels[d])
-        if(dz<reach){
-          const diskClear=baseR(d)*1.10+w*Math.abs(wr)+.06
-          const sWeight=1-dz/reach, smoothWeight=sWeight*sWeight*(3-2*sWeight)
-          const baseRSeam=R0+(R1-R0)*vary, targetR=baseRSeam+(diskClear-baseRSeam)*smoothWeight
-          if(r<targetR)r=targetR
+    const absWr=Math.hypot(wr,1e-3)-1e-3
+    const minClear=rBaseDisk*Math.cos(thetaW)+w*absWr+(domed?.025:.008)*hump
+    if(u>0&&u<1){
+      const diff=r-minClear
+      if(diff<.08){
+        const sm=.5*(r+minClear+Math.hypot(diff,.028))-minClear
+        const blend=hump*hump
+        r=r*(1-blend)+(minClear+sm)*blend
+      }
+      if(j-i>1){
+        const reach=Math.min(gap*.88,gap*.52+w+h)
+        for(let d=i;d<j-1;d++){
+          const dz=Math.hypot(z-levels[d],.02)
+          if(dz<reach){
+            const diskClear=baseR(d)*1.10+w*absWr+.06
+            const sWeight=1-dz/reach, smoothWeight=sWeight*sWeight*(3-2*sWeight)
+            const baseRSeam=R0+(R1-R0)*vary, targetR=baseRSeam+(diskClear-baseRSeam)*smoothWeight
+            const dR=r-targetR
+            if(dR<.08)r=.5*(r+targetR+Math.hypot(dR,.03))
+          }
         }
       }
     }
@@ -184,10 +214,30 @@ export function build(s:Surface,opts:Shape=defaults):Model {
     return [(r+offset*wr)*co-offset*wt*si,(r+offset*wr)*si+offset*wt*co,z+offset*wz]
   }
 
-  type GapPlan={mode:1|2; phiR:number; phiL:number; fStepsR:number; midSteps:number; fStepsL:number; steps:number; thetaA:number; thetaB:number}
+  type GapPlan={
+    steps:number; thetaA:number; Phi:number
+    rA:number; rB:number; zA:number; zB:number
+    tAr:number; tAt:number; tAz:number
+    tBr:number; tBt:number; tBz:number
+  }
   const diskGapPlans:GapPlan[][]=new Array(n)
   let vCount=0, fCount=0, eCount=0, maxRingLen=24*q
   const diskRingLens=new Int32Array(n)
+  const portCornerTangent=(port:number,isExit:boolean):[number,number,number]=>{
+    const k=port>>1,end=port&1,odd=Boolean(bands[k].twist&1),eps=1e-5
+    const diskXi=isExit?1:-1, bandXi=(end===1&&odd)?-diskXi:diskXi
+    let dx:number,dy:number,dz:number
+    if(end===0){const p0=evalBand(k,0,bandXi),p1=evalBand(k,eps,bandXi),s=isExit?-1:1; dx=s*(p1[0]-p0[0]);dy=s*(p1[1]-p0[1]);dz=s*(p1[2]-p0[2])}
+    else{const p0=evalBand(k,1-eps,bandXi),p1=evalBand(k,1,bandXi),s=isExit?1:-1; dx=s*(p1[0]-p0[0]);dy=s*(p1[1]-p0[1]);dz=s*(p1[2]-p0[2])}
+    const len=Math.max(1e-12,Math.hypot(dx,dy,dz))
+    return [dx/len,dy/len,dz/len]
+  }
+  const portExitPoint=(port:number,isExit:boolean):[number,number,number]=>{
+    const k=port>>1,end=port&1,odd=Boolean(bands[k].twist&1)
+    const diskXi=isExit?1:-1, bandXi=(end===1&&odd)?-diskXi:diskXi
+    return evalBand(k,end===0?0:1,bandXi)
+  }
+
   for(let d=0;d<n;d++){
     const row=incident[d]
     let ringLen=0, diskEdges=0
@@ -198,22 +248,19 @@ export function build(s:Surface,opts:Shape=defaults):Model {
       ringLen=row.length*(cols+1)
       for(let l=0;l<row.length;l++){
         const port=row[l], next=row[(l+1)%row.length]
-        const thetaA=angles(port>>1)+bAlpha[port], thetaB=angles(next>>1)-bAlpha[next]+(l===row.length-1?tau:0)
-        const Phi=Math.max(1e-6,thetaB-thetaA)
-        const phiR=Math.min(.44*Phi,Math.min(.92,Math.max(.36,1.9*bThetaW[port])))
-        const phiL=Math.min(.44*Phi,Math.min(.92,Math.max(.36,1.9*bThetaW[next])))
-        const midArc=Phi-phiR-phiL
-        if(row.length===1||Phi>2.35||(layout==='Circular braid'&&midArc>=.75)){
-          const fStepsR=Math.max(3,2*q+2), fStepsL=Math.max(3,2*q+2)
-          const midSteps=Math.max(4,Math.ceil(Math.max(.15,midArc)*(q===1?24:32*q)/tau))
-          const steps=fStepsR+midSteps+fStepsL
-          plans[l]={mode:1,phiR,phiL,fStepsR,midSteps,fStepsL,steps,thetaA,thetaB}
-          ringLen+=steps-1; diskEdges+=steps
-        }else{
-          const steps=Phi<.08?2:Phi<.25?Math.max(3,2*q+1):Math.max(4*q+2,Math.ceil(Phi*(q===1?4:q*6))+2)
-          plans[l]={mode:2,phiR:0,phiL:0,fStepsR:0,midSteps:0,fStepsL:0,steps,thetaA,thetaB}
-          ringLen+=steps-1; diskEdges+=steps
-        }
+        const [pAx,pAy,zA]=portExitPoint(port,true), [pBx,pBy,zB]=portExitPoint(next,false)
+        const rA=Math.max(1e-6,Math.hypot(pAx,pAy)), rB=Math.max(1e-6,Math.hypot(pBx,pBy))
+        const thetaA=Math.atan2(pAy,pAx), thetaBraw=Math.atan2(pBy,pBx)
+        let Phi=((thetaBraw-thetaA)%tau+tau)%tau
+        if(row.length===1&&Phi<Math.PI)Phi=tau-Phi
+        if(Phi<1e-5)Phi=1e-5
+        const [tAx,tAy,tAz]=portCornerTangent(port,true), [tBx,tBy,tBz]=portCornerTangent(next,false)
+        const cA=Math.cos(thetaA), sA=Math.sin(thetaA), cB=Math.cos(thetaA+Phi), sB=Math.sin(thetaA+Phi)
+        const tAr=tAx*cA+tAy*sA, tAt=-tAx*sA+tAy*cA
+        const tBr=tBx*cB+tBy*sB, tBt=-tBx*sB+tBy*cB
+        const steps=Math.max(q===1?4:3*q+1,Math.ceil(Phi*(q===1?3.5:4.5*q))+q+1)
+        plans[l]={steps,thetaA,Phi,rA,rB,zA,zB,tAr,tAt,tAz,tBr,tBt,tBz}
+        ringLen+=steps-1; diskEdges+=steps
       }
       diskGapPlans[d]=plans
     }
@@ -230,19 +277,6 @@ export function build(s:Surface,opts:Shape=defaults):Model {
   const addPoint=(x:number,y:number,z:number)=>{const idx=vPtr++,o=idx*3; positions[o]=x;positions[o+1]=y;positions[o+2]=z; return idx}
   const addFace=(a:number,b:number,c:number,tag:number,rev:boolean)=>{const o=fPtr*3; if(rev){faces[o]=a;faces[o+1]=c;faces[o+2]=b}else{faces[o]=a;faces[o+1]=b;faces[o+2]=c}; owner[fPtr++]=tag}
   const addEdge=(a:number,b:number,rev:boolean)=>{const u=rev?b:a,v=rev?a:b; if(nextEdge[u]!==-1)throw Error('Duplicate boundary arc'); nextEdge[u]=v}
-  const hermite=(p0x:number,p0y:number,p0z:number,m0x:number,m0y:number,m0z:number,p1x:number,p1y:number,p1z:number,m1x:number,m1y:number,m1z:number,t:number)=>{
-    const t2=t*t,t3=t2*t,h00=2*t3-3*t2+1,h10=t3-2*t2+t,h01=-2*t3+3*t2,h11=t3-t2
-    return [h00*p0x+h10*m0x+h01*p1x+h11*m1x,h00*p0y+h10*m0y+h01*p1y+h11*m1y,h00*p0z+h10*m0z+h01*p1z+h11*m1z]
-  }
-  const portCornerTangent=(port:number,isExit:boolean):[number,number,number]=>{
-    const k=port>>1,end=port&1,odd=Boolean(bands[k].twist&1),eps=1e-5
-    const diskXi=isExit?1:-1, bandXi=(end===1&&odd)?-diskXi:diskXi
-    let dx:number,dy:number,dz:number
-    if(end===0){const p0=evalBand(k,0,bandXi),p1=evalBand(k,eps,bandXi),s=isExit?-1:1; dx=s*(p1[0]-p0[0]);dy=s*(p1[1]-p0[1]);dz=s*(p1[2]-p0[2])}
-    else{const p0=evalBand(k,1-eps,bandXi),p1=evalBand(k,1,bandXi),s=isExit?1:-1; dx=s*(p1[0]-p0[0]);dy=s*(p1[1]-p0[1]);dz=s*(p1[2]-p0[2])}
-    const len=Math.max(1e-12,Math.hypot(dx,dy,dz))
-    return [dx/len,dy/len,dz/len]
-  }
 
   const ringBuf=new Int32Array(maxRingLen), ringSlope=new Float64Array(maxRingLen), ringA=new Int32Array(maxRingLen), ringB=new Int32Array(maxRingLen)
   for(let d=0;d<n;d++){
@@ -264,51 +298,36 @@ export function build(s:Surface,opts:Shape=defaults):Model {
       for(let l=0;l<row.length;l++){
         const port=row[l],next=row[(l+1)%row.length],jOff=port*(cols+1),slA=bSlope[port],slB=bSlope[next]
         for(let j=0;j<=cols;j++){ringSlope[rPtr]=slA; ringBuf[rPtr++]=joints[jOff+j]}
-        const plan=plans[l], pAIdx=joints[jOff+cols], pBIdx=joints[next*(cols+1)], pA3=pAIdx*3, pB3=pBIdx*3
-        const pAx=positions[pA3],pAy=positions[pA3+1],pAz=positions[pA3+2],pBx=positions[pB3],pBy=positions[pB3+1],pBz=positions[pB3+2]
-        const [tAx,tAy,tAz]=portCornerTangent(port,true), [tBx,tBy,tBz]=portCornerTangent(next,false)
+        const plan=plans[l], pAIdx=joints[jOff+cols], pBIdx=joints[next*(cols+1)]
+        const {steps,thetaA,Phi,rA,rB,zA,zB,tAr,tAt,tAz,tBr,tBt,tBz}=plan
+        // Unified single-piece C-infinity cylindrical arc matching exact 3D port positions & tangents without internal splice kinks.
+        const rMean=.5*(rA+rB)
+        const arcSpan=Math.hypot(rMean*Phi,rB-rA,zB-zA)
+        const beta=Math.max(0,.82*(Phi-.72))
+        const speed=Math.min(arcSpan*1.02,rMean*(.52+.58*Math.min(Phi,2.2)))
+        const dR0=speed*tAr, dR1=speed*tBr
+        const dT0=Math.max(0,Math.min(2.6*Phi,(speed*tAt)/rA))
+        const dT1=Math.max(0,Math.min(2.6*Phi,(speed*tBt)/rB))
+        const dZ0=speed*tAz, dZ1=speed*tBz
+        const psiMid=.125*Math.exp(-.5*beta)
+        const rHermMid=rMean+(dR0-dR1)*psiMid
+        const rWaist=row.length===1?r*.90:r*Math.max(.58,1-.74*waistFactor*Math.sin(Math.min(Phi*.5,Math.PI*.5)))
+        const waistRamp=Phi>.80?Math.min(1,(Phi-.80)/1.35):0
+        const extraWaist=Math.max(0,rHermMid-rWaist)*(waistRamp*waistRamp*(3-2*waistRamp))
+        const waveAmp=(row.length===1||Phi<1.15)?0:.082*gap*Math.min(1,(Phi-1.15)/1.25)*(d===0?1:d===n-1?-1:(l&1?1:-1))
         let prev=pAIdx
-        if(plan.mode===1){
-          const Phi=plan.thetaB-plan.thetaA
-          const rMid=row.length===1?r*.92:r*Math.max(.58,1-.78*waistFactor*Math.sin(Math.min(Phi*.5,Math.PI*.5)))
-          const angR=plan.thetaA+plan.phiR, angL=plan.thetaB-plan.phiL, rJoin=.5*(r+rMid)
-          const zMid=row.length===1?z:(.5*(pAz+pBz)*.6+z*.4), zSpan=row.length===1?0:(pBz-pAz)*.28
-          const zR=zMid-zSpan, zL=zMid+zSpan
-          const qRx=rJoin*Math.cos(angR), qRy=rJoin*Math.sin(angR), tRx=-Math.sin(angR), tRy=Math.cos(angR)
-          const qLx=rJoin*Math.cos(angL), qLy=rJoin*Math.sin(angL), tLx=-Math.sin(angL), tLy=Math.cos(angL)
-          const mR=.90*Math.hypot(qRx-pAx,qRy-pAy,zR-pAz), mL=.90*Math.hypot(pBx-qLx,pBy-qLy,pBz-zL)
-          for(let j=1;j<=plan.fStepsR;j++){
-            const u=j/plan.fStepsR, [px,py,pz]=hermite(pAx,pAy,pAz,mR*tAx,mR*tAy,mR*tAz,qRx,qRy,zR,mR*tRx,mR*tRy,0,u)
-            const v=j===plan.fStepsR?addPoint(qRx,qRy,zR):addPoint(px,py,pz), omt=1-u
-            ringSlope[rPtr]=slA*omt*omt; ringBuf[rPtr++]=v; addEdge(prev,v,rev); prev=v
-          }
-          for(let j=1;j<plan.midSteps;j++){
-            const uM=j/plan.midSteps, ang=angR+(angL-angR)*uM, sM=Math.sin(Math.PI*uM), radM=rJoin+(rMid-rJoin)*sM*sM
-            const saddleWave=row.length===1?0:.085*gap*sM*sM*(d===0?1:d===n-1?-1:(l&1?1:-1))
-            const zArc=zR+(zL-zR)*(uM*uM*(3-2*uM))+saddleWave
-            const v=addPoint(radM*Math.cos(ang),radM*Math.sin(ang),zArc)
-            ringSlope[rPtr]=0; ringBuf[rPtr++]=v; addEdge(prev,v,rev); prev=v
-          }
-          for(let j=0;j<plan.fStepsL;j++){
-            const u=j/plan.fStepsL, [px,py,pz]=hermite(qLx,qLy,zL,mL*tLx,mL*tLy,0,pBx,pBy,pBz,mL*tBx,mL*tBy,mL*tBz,u)
-            const v=j===0?addPoint(qLx,qLy,zL):addPoint(px,py,pz)
-            ringSlope[rPtr]=slB*u*u; ringBuf[rPtr++]=v; addEdge(prev,v,rev); prev=v
-          }
-        }else{
-          const Phi=plan.thetaB-plan.thetaA, chord=Math.hypot(pBx-pAx,pBy-pAy,pBz-pAz)
-          const mh=Math.min(1.14*chord,.78*r*Math.max(.50,Phi))
-          const rWaist=r*Math.max(.55,1-waistFactor*Math.sin(Math.min(Phi*.5,Math.PI*.5)))
-          const waistPull=Phi>.65?Math.min(.52,(Phi-.65)*.36):0
-          for(let j=1;j<plan.steps;j++){
-            const u=j/plan.steps
-            let [px,py,pz]=hermite(pAx,pAy,pAz,mh*tAx,mh*tAy,mh*tAz,pBx,pBy,pBz,mh*tBx,mh*tBy,mh*tBz,u)
-            if(waistPull>0){
-              const ang=plan.thetaA+Phi*u, w=waistPull*Math.sin(Math.PI*u)**2
-              px=px*(1-w)+rWaist*Math.cos(ang)*w; py=py*(1-w)+rWaist*Math.sin(ang)*w
-            }
-            const v=addPoint(px,py,pz), sBlend=u*u*(3-2*u)
-            ringSlope[rPtr]=slA*(1-sBlend)+slB*sBlend; ringBuf[rPtr++]=v; addEdge(prev,v,rev); prev=v
-          }
+        for(let j=1;j<steps;j++){
+          const u=j/steps, om=1-u, u2=u*u, om2=om*om
+          const s5=u2*u*(10-15*u+6*u2)
+          const bell=16*u2*om2
+          const psi0=u*om2*Math.exp(-beta*u)
+          const psi1=-om*u2*Math.exp(-beta*om)
+          const radU=Math.max(.26*r,rA+(rB-rA)*s5+dR0*psi0+dR1*psi1-extraWaist*bell)
+          const angU=thetaA+Phi*u+(dT0-Phi)*psi0+(dT1-Phi)*psi1
+          const zU=zA+(zB-zA)*s5+dZ0*psi0+dZ1*psi1+waveAmp*bell
+          const v=addPoint(radU*Math.cos(angU),radU*Math.sin(angU),zU)
+          ringSlope[rPtr]=(slA*(1-s5)+slB*s5)*(1-.65*bell)
+          ringBuf[rPtr++]=v; addEdge(prev,v,rev); prev=v
         }
         addEdge(prev,pBIdx,rev)
       }
@@ -317,9 +336,10 @@ export function build(s:Surface,opts:Shape=defaults):Model {
     for(let j=0;j<ringLen;j++){meanDz+=positions[ringBuf[j]*3+2]-z; meanSl+=ringSlope[j]}
     meanDz/=ringLen; meanSl/=ringLen
     const center=addPoint(0,0,z+h+meanDz*.65)
+    const diskRingVerts:Int32Array[]=new Array(rings)
     let last=ringA, curr=ringB
     for(let k=1;k<=rings;k++){
-      const u=k===rings?1:1-(1-k/rings)**1.28, u2=u*u, u3=u2*u, omt2=(1-u2)**2
+      const u=k/rings, u2=u*u, u3=u2*u, omt2=(1-u2)**2
       if(k===rings)curr=ringBuf
       else for(let j=0;j<ringLen;j++){
         const v=ringBuf[j]*3, rx=positions[v], ry=positions[v+1], rz=positions[v+2]
@@ -327,12 +347,54 @@ export function build(s:Surface,opts:Shape=defaults):Model {
         const dz=(rz-z)*u2+meanDz*.65*(1-u2), sl=ringSlope[j]*u2+meanSl*(1-u2), zDisk=z+h*omt2+(3*dz-sl)*u2+(sl-2*dz)*u3
         curr[j]=addPoint(rx*sc,ry*sc,zDisk)
       }
+      diskRingVerts[k-1]=k===rings?ringBuf.slice(0,ringLen):curr.slice(0,ringLen)
       for(let j=0;j<ringLen;j++){
         const b=j+1<ringLen?j+1:0
         if(k===1)addFace(center,curr[j],curr[b],-d-1,rev)
         else{addFace(last[j],curr[j],curr[b],-d-1,rev); addFace(last[j],curr[b],last[b],-d-1,rev)}
       }
       const tmp=last; last=curr; curr=tmp
+    }
+    // Harmonic relaxation of interior disk vertices (rings 1..rings-1, plus center) eliminates radial sliver
+    // triangles near inward-diving flared ports while keeping the outer boundary ring fixed.
+    if(rings>=2&&row.length>0){
+      const innerCount=1+(rings-1)*ringLen
+      const tmpXY=new Float64Array(innerCount*3)
+      for(let pass=0;pass<4;pass++){
+        let cxSum=0, cySum=0, czSum=0
+        const r0Verts=diskRingVerts[0]
+        for(let j=0;j<ringLen;j++){
+          const o=r0Verts[j]*3
+          cxSum+=positions[o]; cySum+=positions[o+1]; czSum+=positions[o+2]
+        }
+        tmpXY[0]=cxSum/ringLen; tmpXY[1]=cySum/ringLen
+        tmpXY[2]=h>1e-6?positions[center*3+2]:czSum/ringLen
+        let tPtr=3
+        for(let k=0;k<rings-1;k++){
+          const curR=diskRingVerts[k], outerR=diskRingVerts[k+1], innerR=k>0?diskRingVerts[k-1]:null
+          for(let j=0;j<ringLen;j++){
+            const jp=j>0?j-1:ringLen-1, jn=j+1<ringLen?j+1:0
+            const oL=curR[jp]*3, oR=curR[jn]*3, oOut=outerR[j]*3
+            const oIn=innerR?innerR[j]*3:center*3
+            const oDiag1=outerR[jn]*3, oDiag2=innerR?innerR[jp]*3:center*3
+            // 6-neighbor harmonic stencil matching disk triangulation connectivity
+            const wx=(positions[oL]+positions[oR]+positions[oOut]+positions[oIn]+.5*(positions[oDiag1]+positions[oDiag2]))/5
+            const wy=(positions[oL+1]+positions[oR+1]+positions[oOut+1]+positions[oIn+1]+.5*(positions[oDiag1+1]+positions[oDiag2+1]))/5
+            const wz=(positions[oL+2]+positions[oR+2]+positions[oOut+2]+positions[oIn+2]+.5*(positions[oDiag1+2]+positions[oDiag2+2]))/5
+            tmpXY[tPtr++]=wx; tmpXY[tPtr++]=wy
+            tmpXY[tPtr++]=h>1e-6?positions[curR[j]*3+2]*.5+wz*.5:wz
+          }
+        }
+        positions[center*3]=tmpXY[0]; positions[center*3+1]=tmpXY[1]; positions[center*3+2]=tmpXY[2]
+        tPtr=3
+        for(let k=0;k<rings-1;k++){
+          const curR=diskRingVerts[k]
+          for(let j=0;j<ringLen;j++){
+            const o=curR[j]*3
+            positions[o]=tmpXY[tPtr++]; positions[o+1]=tmpXY[tPtr++]; positions[o+2]=tmpXY[tPtr++]
+          }
+        }
+      }
     }
   }
 

@@ -4,10 +4,10 @@ Isotopia is an interactive 3D topology studio for braids, knots, links, and orie
 
 ## Highlights
 
-- **Helicoidal-Saddle Seifert Surface Geometry**: Tilted band ports carry helical pitch smoothly across disks while empty disk lobes recess into catenary saddle waists with elevation waves, eliminating flat pancake plates and localized boundary twist clustering.
-- **Harmonic Topological Field & Studio Shading**: Computes a per-vertex harmonic distance-to-boundary and smoothed mean curvature field (`field`), pairing rim-to-basin glaze gradients, curvature sheen, and anti-aliased harmonic Morse isolines with satin-metallic/anodized boundary cords, two-sided 3D surfel ambient occlusion, and 3-zone analytic studio reflections.
+- **Helicoidal-Saddle Seifert Surface & Implicit Elastica Fairing**: Regularized $C^2$ band frames and unified $C^\infty$ cylindrical disk-gap arcs eliminate swallowtail cusps and internal splice kinks; an exact $O(L)$ arc-length-invariant implicit 4th-order biharmonic elastica solver with curvature-radius CFL stability capping, fixed-weight Dirichlet interior relaxation, and conformal De Boor–Sabin cubic Hermite upsampling delivers smooth, zero-self-intersection knots and surfaces across all 249 catalog knots and 8 layouts.
+- **Harmonic Topological Field & Studio Shading**: Computes a per-vertex harmonic distance-to-boundary and smoothed mean curvature field (`field`), pairing rim-to-basin glaze gradients, curvature sheen, and anti-aliased harmonic Morse isolines with satin-metallic/anodized boundary cords, fused 4-direction Bishop two-sided 3D surfel ambient occlusion, and 3-zone analytic studio reflections.
 - **Exact Invariants & Low-Genus Bandsearch**: Dual-path reduced Burau Alexander polynomials, Temperley–Lieb Jones polynomials, pairwise linking matrices, projection crossing bounds (`arXiv:2612.10656v1`), HFK rank bounds (`arXiv:2504.13005v2`, `arXiv:2610.16539`), homogeneous braid primeness (`arXiv:2408.15730`), and bounded BKL/flype band reduction with exportable `BandsearchRecord` JSON (`*-moves.json`).
-- **Robust Runtime**: Off-thread Web Worker construction, damped fairing with bounded fixed-point revert cascade, Loop subdivision, automatic CPU software fallback, live WebGL 2 context-loss recovery, and strict origin/CSP isolation in the Windows WebView2 shell (`Isotopia.exe`).
+- **Robust Runtime**: Off-thread Web Worker construction, diffused-backtracking fairing with verified anti-flip/non-degeneracy guards, Loop subdivision, automatic CPU software fallback, live WebGL 2 context-loss recovery, and strict origin/CSP isolation in the Windows WebView2 shell (`Isotopia.exe`).
 
 ## Repository Layout
 

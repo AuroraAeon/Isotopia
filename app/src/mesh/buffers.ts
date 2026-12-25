@@ -5,7 +5,7 @@ export type Geometry=Model & {tube:Tube; normals:Float32Array; ao:Float32Array; 
 const tau=Math.PI*2
 const MAX_TUBE_SAMPLES=28_000
 
-const clamp=(v:number,lo:number,hi:number)=>v<lo?lo:v>hi?hi:v
+const clamp=(v:number,lo:number,hi:number)=>!(v>=lo)?lo:v>hi?hi:v
 
 // Parallel transport avoids a Frenet singularity on straight arcs. Distribute
 // the residual rotation over cumulative arc length to close the frame at the seam.
@@ -18,7 +18,7 @@ export function buffers(model:Model):Geometry {
 
   const segSubs:Uint8Array[]=new Array(loops.length)
   const loopSamples=new Int32Array(loops.length)
-  const minChord=Math.max(1e-6,0.5*r)
+  const minChord=Math.max(1e-6,0.08*r)
   let desiredExtra=0
   for(let l=0;l<loops.length;l++){
     const loop=loops[l], len=loop.length
@@ -51,8 +51,12 @@ export function buffers(model:Model):Geometry {
         }
 
         const turn=ang1>ang2?ang1:ang2
-        if(turn>0.035||d12>1.15*r){
-          const sub=turn>0.36||d12>3.2*r?5:turn>0.16||d12>2.2*r?4:turn>0.08||d12>1.6*r?3:2
+        const lenStep=rawCount>2200?1.35:0.85
+        const byLen=d12>Math.max(1e-6,lenStep*r)?Math.ceil(d12/Math.max(1e-6,lenStep*r)):1
+        const byTurn=turn>0.030?Math.ceil(turn/0.036):1
+        const maxSubForChord=d12<0.24*r?2:d12<0.45*r?4:5
+        const sub=clamp(byLen>byTurn?byLen:byTurn,1,maxSubForChord)
+        if(sub>1){
           subs[k]=sub
           desiredExtra+=sub-1
         }
@@ -79,7 +83,7 @@ export function buffers(model:Model):Geometry {
       for(let l=0;l<loops.length&&used<budget;l++){
         const subs=segSubs[l]
         for(let k=0;k<subs.length&&used<budget;k++){
-          if(subs[k]>1&&subs[k]<5){subs[k]++; used++}
+          if(subs[k]>1&&subs[k]<6){subs[k]++; used++}
         }
       }
     }
@@ -145,62 +149,119 @@ export function buffers(model:Model):Geometry {
       if(isBoundVert[c])vertFacesList[cursor[c]++]=fi
     }
 
-    // Move each boundary knot toward its periodic cubic B-spline target (p_{k-1} + 4p_k + p_{k+1})/6
-    // sequentially with altitude, non-degeneracy, and orientation guards.
+    // Symmetric multi-pass zero-shrinkage Taubin boundary polish with altitude, non-degeneracy, and orientation guards.
+    const origMinAlt=new Float64Array(origVertCount)
     for(let l=0;l<loops.length;l++){
-      const loop=loops[l], len=loop.length, alphaArr=knotAlpha[l]
-      if(len<3)continue
+      const loop=loops[l], len=loop.length
       for(let k=0;k<len;k++){
-        const kPrev=k>0?k-1:len-1, kNext=k+1<len?k+1:0
         const uVert=loop[k], u3=uVert*3
-        const i0=loop[kPrev]*3, i2=loop[kNext]*3
-        const p1x=p[u3], p1y=p[u3+1], p1z=p[u3+2]
-        const dkx=(p[i0]+4*p1x+p[i2])/6-p1x
-        const dky=(p[i0+1]+4*p1y+p[i2+1])/6-p1y
-        const dkz=(p[i0+2]+4*p1z+p[i2+2])/6-p1z
-        const dkLen=Math.hypot(dkx,dky,dkz)
-        if(dkLen<1e-12){alphaArr[k]=1; continue}
         let minAlt=Infinity
-        const hBegin=vertFacesHead[uVert], hEnd=vertFacesHead[uVert+1]
-        for(let hi=hBegin;hi<hEnd;hi++){
+        for(let hi=vertFacesHead[uVert],hEnd=vertFacesHead[uVert+1];hi<hEnd;hi++){
           const fi=vertFacesList[hi], fo=fi*3
           const a=f[fo], b=f[fo+1], c=f[fo+2]
           const o1=(a===uVert?b:a)*3, o2=(c===uVert?b:c)*3
-          const ex=surfPositions[o2]-surfPositions[o1], ey=surfPositions[o2+1]-surfPositions[o1+1], ez=surfPositions[o2+2]-surfPositions[o1+2]
-          const ux=surfPositions[u3]-surfPositions[o1], uy=surfPositions[u3+1]-surfPositions[o1+1], uz=surfPositions[u3+2]-surfPositions[o1+2]
+          const ex=p[o2]-p[o1], ey=p[o2+1]-p[o1+1], ez=p[o2+2]-p[o1+2]
+          const ux=p[u3]-p[o1], uy=p[u3+1]-p[o1+1], uz=p[u3+2]-p[o1+2]
           const eLen=Math.hypot(ex,ey,ez)
           const cx=ey*uz-ez*uy, cy=ez*ux-ex*uz, cz=ex*uy-ey*ux
           const alt=eLen>1e-12?Math.hypot(cx,cy,cz)/eLen:0
           if(alt<minAlt)minAlt=alt
         }
-        const capDist=Math.min(0.85*r,0.28*minAlt)
-        let alpha=dkLen>capDist?capDist/dkLen:1
-        for(let attempt=0;attempt<5;attempt++){
-          if(alpha<1e-3){alpha=0; break}
-          const nx=p1x+alpha*dkx, ny=p1y+alpha*dky, nz=p1z+alpha*dkz
-          let ok=true
-          for(let hi=hBegin;hi<hEnd;hi++){
-            const fi=vertFacesList[hi], fo=fi*3
-            const fa=f[fo], fb=f[fo+1], fc=f[fo+2]
-            const ax=fa===uVert?nx:surfPositions[fa*3], ay=fa===uVert?ny:surfPositions[fa*3+1], az=fa===uVert?nz:surfPositions[fa*3+2]
-            const bx=fb===uVert?nx:surfPositions[fb*3], by=fb===uVert?ny:surfPositions[fb*3+1], bz=fb===uVert?nz:surfPositions[fb*3+2]
-            const cx=fc===uVert?nx:surfPositions[fc*3], cy=fc===uVert?ny:surfPositions[fc*3+1], cz=fc===uVert?nz:surfPositions[fc*3+2]
-            const abx=bx-ax, aby=by-ay, abz=bz-az
-            const acx=cx-ax, acy=cy-ay, acz=cz-az
-            const fnx=aby*acz-abz*acy, fny=abz*acx-abx*acz, fnz=abx*acy-aby*acx
-            const nl=Math.hypot(fnx,fny,fnz)
-            if(!(nl>1e-14)){ok=false; break}
-            const onx=origFaceNorm[fo], ony=origFaceNorm[fo+1], onz=origFaceNorm[fo+2]
-            if(onx*onx+ony*ony+onz*onz>.5&&(fnx*onx+fny*ony+fnz*onz)<.5*nl){ok=false; break}
+        origMinAlt[uVert]=Number.isFinite(minAlt)?minAlt:0
+      }
+    }
+    // Exact arc-length-weighted curvature polish (zero unequal-spacing S-hook bias) with verified anti-flip guard.
+    const taubinWeights=[0.32,-0.332,0.28,-0.29]
+    let maxLoopVerts=0
+    for(let l=0;l<loops.length;l++)if(loops[l].length>maxLoopVerts)maxLoopVerts=loops[l].length
+    const loopDelta=new Float64Array(maxLoopVerts*3)
+    for(let l=0;l<loops.length;l++){
+      const loop=loops[l], len=loop.length, alphaArr=knotAlpha[l]
+      alphaArr.fill(1)
+      if(len<4)continue
+      for(let pass=0;pass<taubinWeights.length;pass++){
+        const wPass=taubinWeights[pass]
+        for(let k=0;k<len;k++){
+          const kPrev=k>0?k-1:len-1, kNext=k+1<len?k+1:0
+          const i0=loop[kPrev]*3, i1=loop[k]*3, i2=loop[kNext]*3
+          const p1x=surfPositions[i1], p1y=surfPositions[i1+1], p1z=surfPositions[i1+2]
+          const d0x=surfPositions[i0]-p1x, d0y=surfPositions[i0+1]-p1y, d0z=surfPositions[i0+2]-p1z
+          const d1x=surfPositions[i2]-p1x, d1y=surfPositions[i2+1]-p1y, d1z=surfPositions[i2+2]-p1z
+          const l0=Math.hypot(d0x,d0y,d0z), l1=Math.hypot(d1x,d1y,d1z)
+          let dx=0, dy=0, dz=0
+          if(l0>1e-12&&l1>1e-12){
+            // Exact arc-length second-order curvature vector (0 tangential bias on arbitrary non-uniform spacing)
+            const invSum=1/(l0+l1)
+            const c0=l1*invSum, c1=l0*invSum
+            const normX=c0*d0x+c1*d1x, normY=c0*d0y+c1*d1y, normZ=c0*d0z+c1*d1z
+            dx=wPass*normX; dy=wPass*normY; dz=wPass*normZ
+            if(wPass>0){
+              // Gentle tangential chord-length equalization only on positive pass
+              const mx=.5*(d0x+d1x), my=.5*(d0y+d1y), mz=.5*(d0z+d1z)
+              const tx=d1x-d0x, ty=d1y-d0y, tz=d1z-d0z
+              const t2=tx*tx+ty*ty+tz*tz
+              if(t2>1e-16){
+                const mDotT=(mx*tx+my*ty+mz*tz)/t2
+                const tw=.18*wPass
+                dx+=tw*tx*mDotT; dy+=tw*ty*mDotT; dz+=tw*tz*mDotT
+              }
+            }
           }
-          if(ok)break
-          alpha*=.5
+          const k3=k*3
+          loopDelta[k3]=dx; loopDelta[k3+1]=dy; loopDelta[k3+2]=dz
         }
-        alphaArr[k]=alpha
-        if(alpha>0){
-          surfPositions[u3]=p1x+alpha*dkx
-          surfPositions[u3+1]=p1y+alpha*dky
-          surfPositions[u3+2]=p1z+alpha*dkz
+        for(let k=0;k<len;k++){
+          const uVert=loop[k], u3=uVert*3, k3=k*3
+          const p1x=surfPositions[u3], p1y=surfPositions[u3+1], p1z=surfPositions[u3+2]
+          let dkx=loopDelta[k3], dky=loopDelta[k3+1], dkz=loopDelta[k3+2]
+          const dkLen=Math.hypot(dkx,dky,dkz)
+          if(dkLen<1e-12)continue
+          const capTotal=Math.min(1.15*r,0.34*origMinAlt[uVert])
+          if(capTotal<=1e-9)continue
+          let alpha=1
+          const totX=(p1x+dkx)-p[u3], totY=(p1y+dky)-p[u3+1], totZ=(p1z+dkz)-p[u3+2]
+          const totLen=Math.hypot(totX,totY,totZ)
+          if(totLen>capTotal){
+            const curX=p1x-p[u3], curY=p1y-p[u3+1], curZ=p1z-p[u3+2]
+            const remain=Math.max(0,capTotal-Math.hypot(curX,curY,curZ))
+            alpha=Math.min(1,remain/dkLen)
+          }
+          const prevVert=loop[k>0?k-1:len-1], nextVert=loop[k+1<len?k+1:0]
+          const pPrev3=prevVert*3, pNext3=nextVert*3
+          const origPrevLen=Math.hypot(p[u3]-p[pPrev3],p[u3+1]-p[pPrev3+1],p[u3+2]-p[pPrev3+2])
+          const origNextLen=Math.hypot(p[pNext3]-p[u3],p[pNext3+1]-p[u3+1],p[pNext3+2]-p[u3+2])
+          const minPrevLen=0.25*origPrevLen, minNextLen=0.25*origNextLen
+          const hBegin=vertFacesHead[uVert], hEnd=vertFacesHead[uVert+1]
+          let accepted=false
+          for(let attempt=0;attempt<5;attempt++){
+            if(alpha<1e-3){alpha=0; break}
+            const nx=p1x+alpha*dkx, ny=p1y+alpha*dky, nz=p1z+alpha*dkz
+            let ok=true
+            // Prevent boundary edges from collapsing near zero length under Taubin displacement.
+            if(origPrevLen>1e-12&&Math.hypot(nx-surfPositions[pPrev3],ny-surfPositions[pPrev3+1],nz-surfPositions[pPrev3+2])<minPrevLen)ok=false
+            if(ok&&origNextLen>1e-12&&Math.hypot(surfPositions[pNext3]-nx,surfPositions[pNext3+1]-ny,surfPositions[pNext3+2]-nz)<minNextLen)ok=false
+            if(ok)for(let hi=hBegin;hi<hEnd;hi++){
+              const fi=vertFacesList[hi], fo=fi*3
+              const fa=f[fo], fb=f[fo+1], fc=f[fo+2]
+              const ax=fa===uVert?nx:surfPositions[fa*3], ay=fa===uVert?ny:surfPositions[fa*3+1], az=fa===uVert?nz:surfPositions[fa*3+2]
+              const bx=fb===uVert?nx:surfPositions[fb*3], by=fb===uVert?ny:surfPositions[fb*3+1], bz=fb===uVert?nz:surfPositions[fb*3+2]
+              const cx=fc===uVert?nx:surfPositions[fc*3], cy=fc===uVert?ny:surfPositions[fc*3+1], cz=fc===uVert?nz:surfPositions[fc*3+2]
+              const abx=bx-ax, aby=by-ay, abz=bz-az
+              const acx=cx-ax, acy=cy-ay, acz=cz-az
+              const fnx=aby*acz-abz*acy, fny=abz*acx-abx*acz, fnz=abx*acy-aby*acx
+              const nl=Math.hypot(fnx,fny,fnz)
+              if(!(nl>1e-14)){ok=false; break}
+              const onx=origFaceNorm[fo], ony=origFaceNorm[fo+1], onz=origFaceNorm[fo+2]
+              if(onx*onx+ony*ony+onz*onz>.5&&(fnx*onx+fny*ony+fnz*onz)<.5*nl){ok=false; break}
+            }
+            if(ok){accepted=true; break}
+            alpha*=.5
+          }
+          if(accepted&&alpha>0){
+            surfPositions[u3]=p1x+alpha*dkx
+            surfPositions[u3+1]=p1y+alpha*dky
+            surfPositions[u3+2]=p1z+alpha*dkz
+          }
         }
       }
     }
@@ -223,7 +284,8 @@ export function buffers(model:Model):Geometry {
         const uVert=loop[k], vVert=loop[k+1<len?k+1:0]
         const lo=uVert<vVert?uVert:vVert, hi=uVert<vVert?vVert:uVert
         let slot=(Math.imul(lo,73856093)^Math.imul(hi,19349663))&hMask
-        while(hU[slot]!==-1)slot=(slot+1)&hMask
+        while(hU[slot]!==-1&&!((hU[slot]===uVert&&hV[slot]===vVert)||(hU[slot]===vVert&&hV[slot]===uVert)))slot=(slot+1)&hMask
+        if(hU[slot]!==-1)throw Error('Duplicate boundary edge in loops')
         hU[slot]=uVert; hV[slot]=vVert; hCount[slot]=sub-1
       }
     }
@@ -257,7 +319,7 @@ export function buffers(model:Model):Geometry {
     }
   }
 
-  const sides=totalSamples>36000?8:totalSamples>16000?14:Math.min(24,12+4*quality)
+  const sides=totalSamples>30000?8:totalSamples>12000?14:totalSamples>3600?18:Math.min(28,16+4*quality)
   const vertices=new Float32Array(3*totalSamples*sides), tubeNormals=new Float32Array(vertices.length)
   const tubeFaces=new Uint32Array(totalSamples*sides*6), group=new Uint16Array(totalSamples*sides)
   const tubeAo=new Float32Array(2*totalSamples*sides)
@@ -269,6 +331,9 @@ export function buffers(model:Model):Geometry {
   const sampleTan=new Float64Array(maxSampleLen*3)
   const sampleBasis=new Float64Array(maxSampleLen*3)
   const cumLen=new Float64Array(maxSampleLen+1)
+  let maxOrigLoopLen=0
+  for(let l=0;l<loops.length;l++)if(loops[l].length>maxOrigLoopLen)maxOrigLoopLen=loops[l].length
+  const knotTan=new Float64Array(maxOrigLoopLen*3)
 
   // Store global sample frames for tube AO evaluation after surface normals & surfel grid are built.
   const allSamplePos=new Float64Array(totalSamples*3)
@@ -277,20 +342,310 @@ export function buffers(model:Model):Geometry {
   const allSampleVert=new Uint32Array(totalSamples)
   const allSampleFrac=new Float32Array(totalSamples)
 
-  let offset=0, nextVertIdx=origVertCount
-  for(let l=0;l<loops.length;l++){
-    const loop=loops[l], len=loop.length, m=loopSamples[l], subs=segSubs[l]
-    if(m===0){
-      if(refineSurface)surfLoops[l]=new Uint32Array(0)
-      continue
+  // Phase 1: Upsample boundary loops conformally into surfPositions & surfLoops with unified allocation invariant.
+  const findEdgeSlot=(a:number,b:number)=>{
+    if(!refineSurface)return -1
+    const lo=a<b?a:b, hi=a<b?b:a
+    let slot=(Math.imul(lo,73856093)^Math.imul(hi,19349663))&hMask
+    while(hU![slot]!==-1&&!((hU![slot]===a&&hV![slot]===b)||(hU![slot]===b&&hV![slot]===a)))slot=(slot+1)&hMask
+    return hU![slot]===-1?-1:slot
+  }
+  const fillEdgeVerts=(a:number,b:number,out:Uint32Array)=>{
+    const slot=findEdgeSlot(a,b)
+    if(slot===-1)return 0
+    const cnt=hCount![slot], first=hStart![slot]
+    if(hU![slot]===a){for(let i=0;i<cnt;i++)out[i]=first+i}
+    else{for(let i=0;i<cnt;i++)out[i]=first+cnt-1-i}
+    return cnt
+  }
+
+  let nextVertIdx=origVertCount
+  if(refineSurface){
+    for(let l=0;l<loops.length;l++){
+      const loop=loops[l], len=loop.length, m=loopSamples[l], subs=segSubs[l]
+      if(m===0){surfLoops[l]=new Uint32Array(0); continue}
+      const newLoop=new Uint32Array(m)
+      const alphaArr=knotAlpha[l]
+
+      let fallbackTx=0, fallbackTy=0, fallbackTz=1
+      for(let k=0;k<len;k++){
+        const i1=loop[k]*3, i2=loop[k+1<len?k+1:0]*3
+        const dx=surfPositions[i2]-surfPositions[i1], dy=surfPositions[i2+1]-surfPositions[i1+1], dz=surfPositions[i2+2]-surfPositions[i1+2]
+        const dl=Math.hypot(dx,dy,dz)
+        if(dl>1e-12){
+          const inv=1/dl
+          fallbackTx=dx*inv; fallbackTy=dy*inv; fallbackTz=dz*inv
+          break
+        }
+      }
+
+      // Precompute overshoot-free chord-length Bessel parabolic unit tangents directly on polished surfPositions.
+      for(let k=0;k<len;k++){
+        const kPrev=k>0?k-1:len-1, kNext=k+1<len?k+1:0
+        const i0=loop[kPrev]*3, i1=loop[k]*3, i2=loop[kNext]*3
+        const d0x=surfPositions[i1]-surfPositions[i0], d0y=surfPositions[i1+1]-surfPositions[i0+1], d0z=surfPositions[i1+2]-surfPositions[i0+2]
+        const d1x=surfPositions[i2]-surfPositions[i1], d1y=surfPositions[i2+1]-surfPositions[i1+1], d1z=surfPositions[i2+2]-surfPositions[i1+2]
+        const l0=Math.hypot(d0x,d0y,d0z), l1=Math.hypot(d1x,d1y,d1z)
+        let tx=fallbackTx, ty=fallbackTy, tz=fallbackTz
+        if(l0>1e-12&&l1>1e-12){
+          const w0=l1/(l0*(l0+l1)), w1=l0/(l1*(l0+l1))
+          const vx=w0*d0x+w1*d1x, vy=w0*d0y+w1*d1y, vz=w0*d0z+w1*d1z
+          const vl=Math.hypot(vx,vy,vz)
+          if(vl>1e-12){const inv=1/vl; tx=vx*inv; ty=vy*inv; tz=vz*inv}
+          else{const inv=1/l1; tx=d1x*inv; ty=d1y*inv; tz=d1z*inv}
+        }else if(l1>1e-12){
+          const inv=1/l1; tx=d1x*inv; ty=d1y*inv; tz=d1z*inv
+        }else if(l0>1e-12){
+          const inv=1/l0; tx=d0x*inv; ty=d0y*inv; tz=d0z*inv
+        }
+        const k3=k*3
+        knotTan[k3]=tx; knotTan[k3+1]=ty; knotTan[k3+2]=tz
+      }
+
+      // Closed periodic C1/G2 arc-length geometric cubic Hermite upsampling directly on surfPositions.
+      let outIdx=0
+      for(let k=0;k<len;k++){
+        const kNext=k+1<len?k+1:0
+        const uVert=loop[k], vVert=loop[kNext]
+        const i1=uVert*3, i2=vVert*3
+
+        const s1x=surfPositions[i1], s1y=surfPositions[i1+1], s1z=surfPositions[i1+2]
+        const s2x=surfPositions[i2], s2y=surfPositions[i2+1], s2z=surfPositions[i2+2]
+        const d12x=s2x-s1x, d12y=s2y-s1y, d12z=s2z-s1z
+        const d12=Math.hypot(d12x,d12y,d12z)
+        const chordInv=d12>1e-12?1/d12:0
+        const chordTx=d12x*chordInv, chordTy=d12y*chordInv, chordTz=d12z*chordInv
+
+        const kt0=k*3, kt1=kNext*3
+        const t0x=knotTan[kt0], t0y=knotTan[kt0+1], t0z=knotTan[kt0+2]
+        const t1x=knotTan[kt1], t1y=knotTan[kt1+1], t1z=knotTan[kt1+2]
+        const cos0=clamp(t0x*chordTx+t0y*chordTy+t0z*chordTz,-0.5,1)
+        const cos1=clamp(t1x*chordTx+t1y*chordTy+t1z*chordTz,-0.5,1)
+        const m0Len=d12*(3/(2+Math.max(0.25,cos0)))
+        const m1Len=d12*(3/(2+Math.max(0.25,cos1)))
+        const m0x=t0x*m0Len, m0y=t0y*m0Len, m0z=t0z*m0Len
+        const m1x=t1x*m1Len, m1y=t1y*m1Len, m1z=t1z*m1Len
+        const useSpline=len>=3&&alphaArr!==null&&d12>1e-12
+
+        const sub=subs[k]
+        const maxDev=Math.min(0.45*d12,1.25*r)
+        let segOpp=-1
+        let w1x=0, w1y=0, w1z=0, s1v=0
+        let w2x=0, w2y=0, w2z=0, s2u=0
+        let hInX=0, hInY=0, hInZ=0, inwardLimit=Infinity
+        if(sub>1){
+          const slot=findEdgeSlot(uVert,vVert)
+          hStart![slot]=nextVertIdx
+          const alt=hAlt![slot]
+          segOpp=hOpp![slot]
+          if(segOpp>=0){
+            const o3=segOpp*3, opx=surfPositions[o3], opy=surfPositions[o3+1], opz=surfPositions[o3+2]
+            const uox=opx-s1x, uoy=opy-s1y, uoz=opz-s1z
+            const vox=opx-s2x, voy=opy-s2y, voz=opz-s2z
+            const fnx=d12y*uoz-d12z*uoy, fny=d12z*uox-d12x*uoz, fnz=d12x*uoy-d12y*uox
+            const hVx=fny*d12z-fnz*d12y, hVy=fnz*d12x-fnx*d12z, hVz=fnx*d12y-fny*d12x
+            const hLen=Math.hypot(hVx,hVy,hVz)
+            if(hLen>1e-16&&Number.isFinite(alt)){
+              const invH=1/hLen
+              hInX=hVx*invH; hInY=hVy*invH; hInZ=hVz*invH
+              inwardLimit=0.46*alt
+            }
+            const m1vx=fny*uoz-fnz*uoy, m1vy=fnz*uox-fnx*uoz, m1vz=fnx*uoy-fny*uox
+            const l1=Math.hypot(m1vx,m1vy,m1vz)
+            if(l1>1e-16){
+              const inv1=1/l1
+              w1x=m1vx*inv1; w1y=m1vy*inv1; w1z=m1vz*inv1
+              s1v=d12x*w1x+d12y*w1y+d12z*w1z
+              if(s1v<0){w1x=-w1x; w1y=-w1y; w1z=-w1z; s1v=-s1v}
+            }
+            const m2vx=fny*voz-fnz*voy, m2vy=fnz*vox-fnx*voz, m2vz=fnx*voy-fny*vox
+            const l2=Math.hypot(m2vx,m2vy,m2vz)
+            if(l2>1e-16){
+              const inv2=1/l2
+              w2x=m2vx*inv2; w2y=m2vy*inv2; w2z=m2vz*inv2
+              s2u=-(d12x*w2x+d12y*w2y+d12z*w2z)
+              if(s2u<0){w2x=-w2x; w2y=-w2y; w2z=-w2z; s2u=-s2u}
+            }
+          }
+        }
+
+        let segScale=1
+        if(useSpline&&sub>1){
+          for(let s=1;s<sub;s++){
+            const u=s/sub, u2=u*u, om=1-u, om2=om*om
+            const h00=om2*(1+2*u), h10=u*om2, h01=u2*(3-2*u), h11=-u2*om
+            const cx=h00*s1x+h10*m0x+h01*s2x+h11*m1x
+            const cy=h00*s1y+h10*m0y+h01*s2y+h11*m1y
+            const cz=h00*s1z+h10*m0z+h01*s2z+h11*m1z
+            const lx=s1x+d12x*u, ly=s1y+d12y*u, lz=s1z+d12z*u
+            const dvx=cx-lx, dvy=cy-ly, dvz=cz-lz
+            const devLen=Math.hypot(dvx,dvy,dvz)
+            const scale=devLen>maxDev?maxDev/devLen:1
+            if(scale<segScale)segScale=scale
+            if(inwardLimit<Infinity){
+              const dIn=dvx*hInX+dvy*hInY+dvz*hInZ
+              if(dIn>inwardLimit){
+                const lim=inwardLimit/dIn
+                if(lim<segScale)segScale=lim
+              }
+            }
+            if(segScale>0){
+              if(s1v>1e-12){
+                const dW1=dvx*w1x+dvy*w1y+dvz*w1z
+                if(dW1<-1e-15){const lim=0.80*u*s1v/(-dW1); if(lim<segScale)segScale=lim}
+              }
+              if(s2u>1e-12){
+                const dW2=dvx*w2x+dvy*w2y+dvz*w2z
+                if(dW2<-1e-15){const lim=0.80*(1-u)*s2u/(-dW2); if(lim<segScale)segScale=lim}
+              }
+              for(let pass=0;pass<2;pass++){
+                const endV=pass===0?uVert:vVert
+                const hEnd=vertFacesHead![endV+1]
+                for(let hi=vertFacesHead![endV];hi<hEnd;hi++){
+                  const fi=vertFacesList![hi], fo=fi*3
+                  const fa=f[fo], fb=f[fo+1], fc=f[fo+2]
+                  if((fa===uVert||fb===uVert||fc===uVert)&&(fa===vVert||fb===vVert||fc===vVert))continue
+                  const nx=faceNorm![fo], ny=faceNorm![fo+1], nz=faceNorm![fo+2]
+                  const dN=dvx*nx+dvy*ny+dvz*nz
+                  if(Math.abs(dN)<=1e-15)continue
+                  const sL=(pass===0?u:-(1-u))*(d12x*nx+d12y*ny+d12z*nz)
+                  if(sL*dN>=0||Math.abs(sL)<=1e-10)continue
+                  const tHit=-sL/dN
+                  if(tHit>=segScale)continue
+                  const hx=lx+tHit*dvx, hy=ly+tHit*dvy, hz=lz+tHit*dvz
+                  const a3=fa*3, b3=fb*3, c3=fc*3
+                  const e1x=surfPositions[b3]-surfPositions[a3], e1y=surfPositions[b3+1]-surfPositions[a3+1], e1z=surfPositions[b3+2]-surfPositions[a3+2]
+                  const e2x=surfPositions[c3]-surfPositions[a3], e2y=surfPositions[c3+1]-surfPositions[a3+1], e2z=surfPositions[c3+2]-surfPositions[a3+2]
+                  const hax=hx-surfPositions[a3], hay=hy-surfPositions[a3+1], haz=hz-surfPositions[a3+2]
+                  const d00=e1x*e1x+e1y*e1y+e1z*e1z
+                  const d01=e1x*e2x+e1y*e2y+e1z*e2z
+                  const d11=e2x*e2x+e2y*e2y+e2z*e2z
+                  const d20=hax*e1x+hay*e1y+haz*e1z
+                  const d21=hax*e2x+hay*e2y+haz*e2z
+                  const denom=d00*d11-d01*d01
+                  if(Math.abs(denom)>1e-20){
+                    const invD=1/denom
+                    const uT=(d11*d20-d01*d21)*invD
+                    const vT=(d00*d21-d01*d20)*invD
+                    if(uT>=0&&vT>=0&&uT+vT<=1){
+                      const lim=0.5*tHit
+                      if(lim<segScale)segScale=lim
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Unified allocation invariant: allocate exactly sub-1 interior vertices whenever sub > 1,
+        // falling back to exact linear chord interpolation if d12 <= 1e-12 so hStart/hCount and nextVertIdx never diverge.
+        newLoop[outIdx++]=uVert
+        for(let s=1;s<sub;s++){
+          const u=s/sub
+          const lx=s1x+d12x*u, ly=s1y+d12y*u, lz=s1z+d12z*u
+          let sx=lx, sy=ly, sz=lz
+          if(useSpline){
+            const u2=u*u, om=1-u, om2=om*om
+            const h00=om2*(1+2*u), h10=u*om2, h01=u2*(3-2*u), h11=-u2*om
+            const cx=h00*s1x+h10*m0x+h01*s2x+h11*m1x
+            const cy=h00*s1y+h10*m0y+h01*s2y+h11*m1y
+            const cz=h00*s1z+h10*m0z+h01*s2z+h11*m1z
+            sx=segScale<1?lx+(cx-lx)*segScale:cx
+            sy=segScale<1?ly+(cy-ly)*segScale:cy
+            sz=segScale<1?lz+(cz-lz)*segScale:cz
+          }
+          const vIdx=nextVertIdx++
+          const v3=vIdx*3
+          surfPositions[v3]=sx; surfPositions[v3+1]=sy; surfPositions[v3+2]=sz
+          newLoop[outIdx++]=vIdx
+        }
+      }
+      surfLoops[l]=newLoop
     }
-    const newLoop=refineSurface?new Uint32Array(m):null
-    const alphaArr=refineSurface?knotAlpha[l]:null
+
+    // Phase 2: Joint anti-flip & non-degeneracy guard for corner/ear triangles with >= 2 upsampled boundary edges.
+    // Runs before tube extraction so any damped corner edge remains 100% conformal with the boundary tube.
+    const ce0=new Uint32Array(8), ce1=new Uint32Array(8), ce2=new Uint32Array(8)
+    const triOk=(v0:number,v1:number,v2:number,fnx:number,fny:number,fnz:number)=>{
+      const i0=v0*3, i1=v1*3, i2=v2*3
+      const abx=surfPositions[i1]-surfPositions[i0], aby=surfPositions[i1+1]-surfPositions[i0+1], abz=surfPositions[i1+2]-surfPositions[i0+2]
+      const acx=surfPositions[i2]-surfPositions[i0], acy=surfPositions[i2+1]-surfPositions[i0+1], acz=surfPositions[i2+2]-surfPositions[i0+2]
+      const nx=aby*acz-abz*acy, ny=abz*acx-abx*acz, nz=abx*acy-aby*acx
+      const nl=Math.hypot(nx,ny,nz)
+      return nl>1e-14&&(nx*fnx+ny*fny+nz*fnz)>0.30*nl
+    }
+    const dampEdge=(slot:number,factor:number)=>{
+      if(slot<0)return
+      const u3=hU![slot]*3, v3=hV![slot]*3, cnt=hCount![slot], first=hStart![slot], sub=cnt+1
+      const ux=surfPositions[u3], uy=surfPositions[u3+1], uz=surfPositions[u3+2]
+      const dx=surfPositions[v3]-ux, dy=surfPositions[v3+1]-uy, dz=surfPositions[v3+2]-uz
+      for(let i=0;i<cnt;i++){
+        const frac=(i+1)/sub
+        const lx=ux+dx*frac, ly=uy+dy*frac, lz=uz+dz*frac
+        const o=(first+i)*3
+        if(factor===0){surfPositions[o]=lx; surfPositions[o+1]=ly; surfPositions[o+2]=lz}
+        else{
+          surfPositions[o]=lx+(surfPositions[o]-lx)*factor
+          surfPositions[o+1]=ly+(surfPositions[o+1]-ly)*factor
+          surfPositions[o+2]=lz+(surfPositions[o+2]-lz)*factor
+        }
+      }
+    }
+    for(let fi=0;fi<origFaceCount;fi++){
+      const o=fi*3, a=f[o], b=f[o+1], c=f[o+2]
+      const s0=findEdgeSlot(a,b), s1=findEdgeSlot(b,c), s2=findEdgeSlot(c,a)
+      const nUp=(s0>=0?1:0)+(s1>=0?1:0)+(s2>=0?1:0)
+      if(nUp<2)continue
+      const fnx=faceNorm![o], fny=faceNorm![o+1], fnz=faceNorm![o+2]
+      if(fnx*fnx+fny*fny+fnz*fnz<.5)continue
+      const k0=fillEdgeVerts(a,b,ce0), k1=fillEdgeVerts(b,c,ce1), k2=fillEdgeVerts(c,a,ce2)
+      for(let attempt=0;attempt<9;attempt++){
+        let ok=true
+        if(nUp===2){
+          let v0=a, v1=b, v2=c, mA=ce0, kA=k0, mB=ce1, kB=k1
+          if(k0===0){v0=b; v1=c; v2=a; mA=ce1; kA=k1; mB=ce2; kB=k2}
+          else if(k1===0){v0=c; v1=a; v2=b; mA=ce2; kA=k2; mB=ce0; kB=k0}
+          if(!triOk(v0,mA[0],v2,fnx,fny,fnz))ok=false
+          for(let i=0;ok&&i<kA-1;i++)if(!triOk(mA[i],mA[i+1],v2,fnx,fny,fnz))ok=false
+          const pivot=mA[kA-1]
+          if(ok&&!triOk(pivot,v1,mB[0],fnx,fny,fnz))ok=false
+          for(let i=0;ok&&i<kB-1;i++)if(!triOk(pivot,mB[i],mB[i+1],fnx,fny,fnz))ok=false
+          if(ok&&!triOk(pivot,mB[kB-1],v2,fnx,fny,fnz))ok=false
+        }else{
+          const pA=ce0[0]
+          if(!triOk(a,pA,ce2[k2-1],fnx,fny,fnz))ok=false
+          for(let i=k2-1;ok&&i>0;i--)if(!triOk(ce2[i],pA,ce2[i-1],fnx,fny,fnz))ok=false
+          if(ok&&!triOk(ce2[0],pA,c,fnx,fny,fnz))ok=false
+          for(let i=0;ok&&i<k0-1;i++)if(!triOk(ce0[i],ce0[i+1],c,fnx,fny,fnz))ok=false
+          const pivot=ce0[k0-1]
+          if(ok&&!triOk(pivot,b,ce1[0],fnx,fny,fnz))ok=false
+          for(let i=0;ok&&i<k1-1;i++)if(!triOk(pivot,ce1[i],ce1[i+1],fnx,fny,fnz))ok=false
+          if(ok&&!triOk(pivot,ce1[k1-1],c,fnx,fny,fnz))ok=false
+        }
+        if(ok)break
+        const factor=attempt===8?0:0.5
+        dampEdge(s0,factor); dampEdge(s1,factor); dampEdge(s2,factor)
+      }
+    }
+  }
+
+  // Phase 3: Extrude tube rings using C1-exact Bessel tangents and Float64 Bishop parallel transport on finalized surfLoops.
+  let offset=0
+  for(let l=0;l<loops.length;l++){
+    const activeLoop=surfLoops[l], m=activeLoop.length
+    if(m===0)continue
+
+    for(let k=0;k<m;k++){
+      const vIdx=activeLoop[k], v3=vIdx*3, k3=k*3
+      samplePos[k3]=surfPositions[v3]; samplePos[k3+1]=surfPositions[v3+1]; samplePos[k3+2]=surfPositions[v3+2]
+      allSampleVert[offset+k]=vIdx
+    }
 
     let fallbackTx=0, fallbackTy=0, fallbackTz=1
-    for(let k=0;k<len;k++){
-      const i1=loop[k]*3, i2=loop[k+1<len?k+1:0]*3
-      const dx=surfPositions[i2]-surfPositions[i1], dy=surfPositions[i2+1]-surfPositions[i1+1], dz=surfPositions[i2+2]-surfPositions[i1+2]
+    for(let k=0;k<m;k++){
+      const k3=k*3, kn3=(k+1<m?k+1:0)*3
+      const dx=samplePos[kn3]-samplePos[k3], dy=samplePos[kn3+1]-samplePos[k3+1], dz=samplePos[kn3+2]-samplePos[k3+2]
       const dl=Math.hypot(dx,dy,dz)
       if(dl>1e-12){
         const inv=1/dl
@@ -298,213 +653,28 @@ export function buffers(model:Model):Geometry {
         break
       }
     }
+
     let prevTx=fallbackTx, prevTy=fallbackTy, prevTz=fallbackTz
-
-    // Closed periodic C2 cubic B-spline upsampling with conformal surface endpoint residual blending.
-    let outIdx=0
-    for(let k=0;k<len;k++){
-      const kPrev=k>0?k-1:len-1, kNext=k+1<len?k+1:0, kNext2=kNext+1<len?kNext+1:0
-      const uVert=loop[k], vVert=loop[kNext]
-      const i0=loop[kPrev]*3, i1=uVert*3, i2=vVert*3, i3=loop[kNext2]*3
-      const p0x=p[i0], p0y=p[i0+1], p0z=p[i0+2]
-      const p1x=p[i1], p1y=p[i1+1], p1z=p[i1+2]
-      const p2x=p[i2], p2y=p[i2+1], p2z=p[i2+2]
-      const p3x=p[i3], p3y=p[i3+1], p3z=p[i3+2]
-
-      const s1x=surfPositions[i1], s1y=surfPositions[i1+1], s1z=surfPositions[i1+2]
-      const s2x=surfPositions[i2], s2y=surfPositions[i2+1], s2z=surfPositions[i2+2]
-      const d12x=s2x-s1x, d12y=s2y-s1y, d12z=s2z-s1z
-      const d12=Math.hypot(d12x,d12y,d12z)
-      const chordInv=d12>1e-12?1/d12:0
-      const chordTx=d12x*chordInv, chordTy=d12y*chordInv, chordTz=d12z*chordInv
-
-      const bk0x=(p0x+4*p1x+p2x)/6, bk0y=(p0y+4*p1y+p2y)/6, bk0z=(p0z+4*p1z+p2z)/6
-      const bk1x=(p1x+4*p2x+p3x)/6, bk1y=(p1y+4*p2y+p3y)/6, bk1z=(p1z+4*p2z+p3z)/6
-      const res1x=bk0x-s1x, res1y=bk0y-s1y, res1z=bk0z-s1z
-      const res2x=bk1x-s2x, res2y=bk1y-s2y, res2z=bk1z-s2z
-      const useSpline=refineSurface&&len>=3&&alphaArr!==null
-
-      const sub=subs[k]
-      let maxDev=Math.min(0.45*d12,1.2*r)
-      let segOpp=-1
-      let w1x=0, w1y=0, w1z=0, s1v=0
-      let w2x=0, w2y=0, w2z=0, s2u=0
-      let hInX=0, hInY=0, hInZ=0, inwardLimit=Infinity
-      if(refineSurface&&sub>1){
-        const lo=uVert<vVert?uVert:vVert, hi=uVert<vVert?vVert:uVert
-        let slot=(Math.imul(lo,73856093)^Math.imul(hi,19349663))&hMask
-        while(hU![slot]!==-1&&!((hU![slot]===uVert&&hV![slot]===vVert)||(hU![slot]===vVert&&hV![slot]===uVert)))slot=(slot+1)&hMask
-        hStart![slot]=nextVertIdx
-        const alt=hAlt![slot]
-        segOpp=hOpp![slot]
-        if(segOpp>=0){
-          const o3=segOpp*3, opx=surfPositions[o3], opy=surfPositions[o3+1], opz=surfPositions[o3+2]
-          const uox=opx-s1x, uoy=opy-s1y, uoz=opz-s1z
-          const vox=opx-s2x, voy=opy-s2y, voz=opz-s2z
-          const fnx=d12y*uoz-d12z*uoy, fny=d12z*uox-d12x*uoz, fnz=d12x*uoy-d12y*uox
-          const hVx=fny*d12z-fnz*d12y, hVy=fnz*d12x-fnx*d12z, hVz=fnx*d12y-fny*d12x
-          const hLen=Math.hypot(hVx,hVy,hVz)
-          if(hLen>1e-16&&Number.isFinite(alt)){
-            const invH=1/hLen
-            hInX=hVx*invH; hInY=hVy*invH; hInZ=hVz*invH
-            inwardLimit=0.42*alt
-          }
-          const m1x=fny*uoz-fnz*uoy, m1y=fnz*uox-fnx*uoz, m1z=fnx*uoy-fny*uox
-          const l1=Math.hypot(m1x,m1y,m1z)
-          if(l1>1e-16){
-            const inv1=1/l1
-            w1x=m1x*inv1; w1y=m1y*inv1; w1z=m1z*inv1
-            s1v=d12x*w1x+d12y*w1y+d12z*w1z
-            if(s1v<0){w1x=-w1x; w1y=-w1y; w1z=-w1z; s1v=-s1v}
-          }
-          const m2x=fny*voz-fnz*voy, m2y=fnz*vox-fnx*voz, m2z=fnx*voy-fny*vox
-          const l2=Math.hypot(m2x,m2y,m2z)
-          if(l2>1e-16){
-            const inv2=1/l2
-            w2x=m2x*inv2; w2y=m2y*inv2; w2z=m2z*inv2
-            s2u=-(d12x*w2x+d12y*w2y+d12z*w2z)
-            if(s2u<0){w2x=-w2x; w2y=-w2y; w2z=-w2z; s2u=-s2u}
-          }
-        }
+    for(let k=0;k<m;k++){
+      const kPrev=(k>0?k-1:m-1)*3, k3=k*3, kNext=(k+1<m?k+1:0)*3
+      const d0x=samplePos[k3]-samplePos[kPrev], d0y=samplePos[k3+1]-samplePos[kPrev+1], d0z=samplePos[k3+2]-samplePos[kPrev+2]
+      const d1x=samplePos[kNext]-samplePos[k3], d1y=samplePos[kNext+1]-samplePos[k3+1], d1z=samplePos[kNext+2]-samplePos[k3+2]
+      const l0=Math.hypot(d0x,d0y,d0z), l1=Math.hypot(d1x,d1y,d1z)
+      let tx=prevTx, ty=prevTy, tz=prevTz
+      if(l0>1e-12&&l1>1e-12){
+        const w0=l1/(l0*(l0+l1)), w1=l0/(l1*(l0+l1))
+        const vx=w0*d0x+w1*d1x, vy=w0*d0y+w1*d1y, vz=w0*d0z+w1*d1z
+        const vl=Math.hypot(vx,vy,vz)
+        if(vl>1e-12){const inv=1/vl; tx=vx*inv; ty=vy*inv; tz=vz*inv}
+        else{const inv=1/l1; tx=d1x*inv; ty=d1y*inv; tz=d1z*inv}
+      }else if(l1>1e-12){
+        const inv=1/l1; tx=d1x*inv; ty=d1y*inv; tz=d1z*inv
+      }else if(l0>1e-12){
+        const inv=1/l0; tx=d0x*inv; ty=d0y*inv; tz=d0z*inv
       }
-
-      let segScale=1
-      if(useSpline&&sub>1){
-        for(let s=1;s<sub;s++){
-          const u=s/sub
-          const u2=u*u, u3=u2*u, om=1-u, om2=om*om, om3=om2*om
-          const b0=om3/6
-          const b1=(3*u3-6*u2+4)/6
-          const b2=(-3*u3+3*u2+3*u+1)/6
-          const b3=u3/6
-          const h00=om2*(1+2*u), h01=u2*(3-2*u)
-          const cx=b0*p0x+b1*p1x+b2*p2x+b3*p3x-h00*res1x-h01*res2x
-          const cy=b0*p0y+b1*p1y+b2*p2y+b3*p3y-h00*res1y-h01*res2y
-          const cz=b0*p0z+b1*p1z+b2*p2z+b3*p3z-h00*res1z-h01*res2z
-          const lx=s1x+d12x*u, ly=s1y+d12y*u, lz=s1z+d12z*u
-          const dvx=cx-lx, dvy=cy-ly, dvz=cz-lz
-          const devLen=Math.hypot(dvx,dvy,dvz)
-          let scale=devLen>maxDev?maxDev/devLen:1
-          if(scale<segScale)segScale=scale
-          if(inwardLimit<Infinity){
-            const dIn=dvx*hInX+dvy*hInY+dvz*hInZ
-            if(dIn>inwardLimit){
-              const lim=inwardLimit/dIn
-              if(lim<segScale)segScale=lim
-            }
-          }
-          if(segScale>0){
-            if(s1v>1e-12){
-              const dW1=dvx*w1x+dvy*w1y+dvz*w1z
-              if(dW1<-1e-15){const lim=0.78*u*s1v/(-dW1); if(lim<segScale)segScale=lim}
-            }
-            if(s2u>1e-12){
-              const dW2=dvx*w2x+dvy*w2y+dvz*w2z
-              if(dW2<-1e-15){const lim=0.78*(1-u)*s2u/(-dW2); if(lim<segScale)segScale=lim}
-            }
-            for(let pass=0;pass<2;pass++){
-              const endV=pass===0?uVert:vVert
-              const hEnd=vertFacesHead![endV+1]
-              for(let hi=vertFacesHead![endV];hi<hEnd;hi++){
-                const fi=vertFacesList![hi], fo=fi*3
-                const fa=f[fo], fb=f[fo+1], fc=f[fo+2]
-                if((fa===uVert||fb===uVert||fc===uVert)&&(fa===vVert||fb===vVert||fc===vVert))continue
-                const nx=faceNorm![fo], ny=faceNorm![fo+1], nz=faceNorm![fo+2]
-                const dN=dvx*nx+dvy*ny+dvz*nz
-                if(Math.abs(dN)<=1e-15)continue
-                const sL=(pass===0?u:-(1-u))*(d12x*nx+d12y*ny+d12z*nz)
-                if(sL*dN>=0||Math.abs(sL)<=1e-10)continue
-                const tHit=-sL/dN
-                if(tHit>=segScale)continue
-                const hx=lx+tHit*dvx, hy=ly+tHit*dvy, hz=lz+tHit*dvz
-                const a3=fa*3, b3=fb*3, c3=fc*3
-                const e1x=surfPositions[b3]-surfPositions[a3], e1y=surfPositions[b3+1]-surfPositions[a3+1], e1z=surfPositions[b3+2]-surfPositions[a3+2]
-                const e2x=surfPositions[c3]-surfPositions[a3], e2y=surfPositions[c3+1]-surfPositions[a3+1], e2z=surfPositions[c3+2]-surfPositions[a3+2]
-                const hax=hx-surfPositions[a3], hay=hy-surfPositions[a3+1], haz=hz-surfPositions[a3+2]
-                const d00=e1x*e1x+e1y*e1y+e1z*e1z
-                const d01=e1x*e2x+e1y*e2y+e1z*e2z
-                const d11=e2x*e2x+e2y*e2y+e2z*e2z
-                const d20=hax*e1x+hay*e1y+haz*e1z
-                const d21=hax*e2x+hay*e2y+haz*e2z
-                const denom=d00*d11-d01*d01
-                if(Math.abs(denom)>1e-20){
-                  const invD=1/denom
-                  const uT=(d11*d20-d01*d21)*invD
-                  const vT=(d00*d21-d01*d20)*invD
-                  if(uT>=0&&vT>=0&&uT+vT<=1){
-                    const lim=0.5*tHit
-                    if(lim<segScale)segScale=lim
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      for(let s=0;s<sub;s++){
-        const u=s/sub
-        const o3=outIdx*3
-        let tx:number, ty:number, tz:number
-        if(useSpline){
-          const u2=u*u, u3=u2*u, om=1-u, om2=om*om, om3=om2*om
-          const b0=om3/6
-          const b1=(3*u3-6*u2+4)/6
-          const b2=(-3*u3+3*u2+3*u+1)/6
-          const b3=u3/6
-          const db0=-om2*.5
-          const db1=(3*u2-4*u)*.5
-          const db2=(-3*u2+2*u+1)*.5
-          const db3=u2*.5
-          const h00=om2*(1+2*u), h01=u2*(3-2*u)
-          tx=db0*p0x+db1*p1x+db2*p2x+db3*p3x
-          ty=db0*p0y+db1*p1y+db2*p2y+db3*p3y
-          tz=db0*p0z+db1*p1z+db2*p2z+db3*p3z
-          if(segScale<1){
-            tx=d12x+segScale*(tx-d12x)
-            ty=d12y+segScale*(ty-d12y)
-            tz=d12z+segScale*(tz-d12z)
-          }
-          if(s===0){
-            samplePos[o3]=s1x; samplePos[o3+1]=s1y; samplePos[o3+2]=s1z
-            newLoop![outIdx]=uVert
-            allSampleVert[offset+outIdx]=uVert
-          }else{
-            const cx=b0*p0x+b1*p1x+b2*p2x+b3*p3x-h00*res1x-h01*res2x
-            const cy=b0*p0y+b1*p1y+b2*p2y+b3*p3y-h00*res1y-h01*res2y
-            const cz=b0*p0z+b1*p1z+b2*p2z+b3*p3z-h00*res1z-h01*res2z
-            const lx=s1x+d12x*u, ly=s1y+d12y*u, lz=s1z+d12z*u
-            const sx=segScale<1?lx+(cx-lx)*segScale:cx
-            const sy=segScale<1?ly+(cy-ly)*segScale:cy
-            const sz=segScale<1?lz+(cz-lz)*segScale:cz
-            samplePos[o3]=sx; samplePos[o3+1]=sy; samplePos[o3+2]=sz
-            const vIdx=nextVertIdx++
-            const v3=vIdx*3
-            surfPositions[v3]=sx; surfPositions[v3+1]=sy; surfPositions[v3+2]=sz
-            newLoop![outIdx]=vIdx
-            allSampleVert[offset+outIdx]=vIdx
-          }
-        }else{
-          samplePos[o3]=s1x; samplePos[o3+1]=s1y; samplePos[o3+2]=s1z
-          allSampleVert[offset+outIdx]=uVert
-          tx=chordTx; ty=chordTy; tz=chordTz
-        }
-
-        const tSq=tx*tx+ty*ty+tz*tz
-        if(tSq>1e-12&&Number.isFinite(tSq)){
-          const invT=1/Math.sqrt(tSq)
-          tx*=invT; ty*=invT; tz*=invT
-        }else if(chordInv>0){
-          tx=chordTx; ty=chordTy; tz=chordTz
-        }else{
-          tx=prevTx; ty=prevTy; tz=prevTz
-        }
-        sampleTan[o3]=tx; sampleTan[o3+1]=ty; sampleTan[o3+2]=tz
-        prevTx=tx; prevTy=ty; prevTz=tz
-        outIdx++
-      }
+      sampleTan[k3]=tx; sampleTan[k3+1]=ty; sampleTan[k3+2]=tz
+      prevTx=tx; prevTy=ty; prevTz=tz
     }
-    if(newLoop)surfLoops[l]=newLoop
 
     // Arc-length accumulation in Float64
     cumLen[0]=0
@@ -594,25 +764,13 @@ export function buffers(model:Model):Geometry {
     offset+=m
   }
 
-  // Conformal Seifert surface boundary refinement matching the exact upsampled tube vertices
+  // Phase 4: Conformal Seifert surface boundary refinement matching the exact upsampled tube vertices
   let surfFaces=f
   let surfOwner=owner
   if(refineSurface){
     const findEdgeCount=(a:number,b:number)=>{
-      const lo=a<b?a:b, hi=a<b?b:a
-      let slot=(Math.imul(lo,73856093)^Math.imul(hi,19349663))&hMask
-      while(hU![slot]!==-1&&!((hU![slot]===a&&hV![slot]===b)||(hU![slot]===b&&hV![slot]===a)))slot=(slot+1)&hMask
-      return hU![slot]===-1?0:hCount![slot]
-    }
-    const fillEdgeVerts=(a:number,b:number,out:Uint32Array)=>{
-      const lo=a<b?a:b, hi=a<b?b:a
-      let slot=(Math.imul(lo,73856093)^Math.imul(hi,19349663))&hMask
-      while(hU![slot]!==-1&&!((hU![slot]===a&&hV![slot]===b)||(hU![slot]===b&&hV![slot]===a)))slot=(slot+1)&hMask
-      if(hU![slot]===-1)return 0
-      const cnt=hCount![slot], first=hStart![slot]
-      if(hU![slot]===a){for(let i=0;i<cnt;i++)out[i]=first+i}
-      else{for(let i=0;i<cnt;i++)out[i]=first+cnt-1-i}
-      return cnt
+      const slot=findEdgeSlot(a,b)
+      return slot===-1?0:hCount![slot]
     }
     let outFaceCount=origFaceCount
     for(let fi=0;fi<origFaceCount;fi++){
@@ -621,7 +779,7 @@ export function buffers(model:Model):Geometry {
     }
     surfFaces=new Uint32Array(outFaceCount*3)
     surfOwner=new Int32Array(outFaceCount)
-    const e0=new Uint32Array(4), e1=new Uint32Array(4), e2=new Uint32Array(4)
+    const e0=new Uint32Array(8), e1=new Uint32Array(8), e2=new Uint32Array(8)
     let fPtr=0
     const emit=(v0:number,v1:number,v2:number,tag:number)=>{
       const o=fPtr*3
@@ -823,19 +981,19 @@ export function buffers(model:Model):Geometry {
   }
   let surfelCount=0
   for(let c=0;c<maxCells;c++)if(cellArea[c]>0)surfelCount++
-  const sX=new Float32Array(surfelCount), sY=new Float32Array(surfelCount), sZ=new Float32Array(surfelCount), sA=new Float32Array(surfelCount)
+  const sX=new Float32Array(surfelCount), sY=new Float32Array(surfelCount), sZ=new Float32Array(surfelCount), sA=new Float32Array(surfelCount), sAPi=new Float32Array(surfelCount)
   let sPtr=0
+  const invPi=1/Math.PI
   for(let c=0;c<maxCells;c++){
     const a=cellArea[c]
     if(!(a>0))continue
     const invA=1/a
-    sX[sPtr]=cellCx[c]*invA; sY[sPtr]=cellCy[c]*invA; sZ[sPtr]=cellCz[c]*invA; sA[sPtr]=a
+    sX[sPtr]=cellCx[c]*invA; sY[sPtr]=cellCy[c]*invA; sZ[sPtr]=cellCz[c]*invA; sA[sPtr]=a; sAPi[sPtr]=a*invPi
     sPtr++
   }
 
   const rAo=Math.max(0.1,0.62*boundingRadius), rAo2=rAo*rAo, invRAo=1/rAo
-  const minDist=1.5*r, minDist2=minDist*minDist
-  const invPi=1/Math.PI
+  const minDist=Math.max(1e-6,1.5*r), minDist2=minDist*minDist
   for(let v=0;v<surfVertCount;v++){
     const v3=v*3, v2=v*2
     const px=surfPositions[v3], py=surfPositions[v3+1], pz=surfPositions[v3+2]
@@ -845,43 +1003,45 @@ export function buffers(model:Model):Geometry {
     for(let s=0;s<surfelCount;s++){
       const dx=sX[s]-px, dy=sY[s]-py, dz=sZ[s]-pz
       const d2=dx*dx+dy*dy+dz*dz
-      if(d2<minDist2||d2>rAo2)continue
+      if(!(d2>minDist2)||d2>rAo2)continue
       const d=Math.sqrt(d2)
       const vDotN=(dx*nx+dy*ny+dz*nz)/d
       const absDot=vDotN<0?-vDotN:vDotN
       if(absDot<0.14)continue
-      const sa=sA[s]
-      const w=(sa/(Math.PI*d2+sa))*(1-d*invRAo)*(absDot-0.14)/0.86
+      const sap=sAPi[s]
+      const w=(sap/(d2+sap))*(1-d*invRAo)*(absDot-0.14)/0.86
       if(vDotN>0)occF+=w; else occB+=w
     }
     surfAo[v2]=clamp(Math.exp(-1.15*occF),0.40,1)
     surfAo[v2+1]=clamp(Math.exp(-1.15*occB),0.40,1)
   }
 
-  // Tube ring AO evaluated along the 4 Bishop cardinal directions + surface-contact underside darkening.
-  const evalDirAo=(px:number,py:number,pz:number,nx:number,ny:number,nz:number)=>{
-    let occ=0
-    for(let s=0;s<surfelCount;s++){
-      const dx=sX[s]-px, dy=sY[s]-py, dz=sZ[s]-pz
-      const d2=dx*dx+dy*dy+dz*dz
-      if(d2<minDist2||d2>rAo2)continue
-      const d=Math.sqrt(d2)
-      const vDotN=(dx*nx+dy*ny+dz*nz)/d
-      if(vDotN<0.08)continue
-      const sa=sA[s]
-      occ+=(sa*invPi/(d2+sa*invPi))*(1-d*invRAo)*(vDotN-0.08)/0.92
-    }
-    return clamp(Math.exp(-1.15*occ),0.40,1)
-  }
+  // Fused 4-direction Bishop cardinal tube ring AO (evaluates surfel distance once per sample instead of 4x).
+  const inv092=1/0.92
   for(let k=0;k<totalSamples;k++){
     const k3=k*3
     const px=allSamplePos[k3], py=allSamplePos[k3+1], pz=allSamplePos[k3+2]
     const rx=allSampleR[k3], ry=allSampleR[k3+1], rz=allSampleR[k3+2]
     const vx=allSampleV[k3], vy=allSampleV[k3+1], vz=allSampleV[k3+2]
-    const aoPR=evalDirAo(px,py,pz,rx,ry,rz)
-    const aoMR=evalDirAo(px,py,pz,-rx,-ry,-rz)
-    const aoPV=evalDirAo(px,py,pz,vx,vy,vz)
-    const aoMV=evalDirAo(px,py,pz,-vx,-vy,-vz)
+    let occPR=0, occMR=0, occPV=0, occMV=0
+    for(let s=0;s<surfelCount;s++){
+      const dx=sX[s]-px, dy=sY[s]-py, dz=sZ[s]-pz
+      const d2=dx*dx+dy*dy+dz*dz
+      if(!(d2>minDist2)||d2>rAo2)continue
+      const d=Math.sqrt(d2), invD=1/d
+      const sap=sAPi[s]
+      const baseW=(sap/(d2+sap))*(1-d*invRAo)*inv092
+      const dotR=(dx*rx+dy*ry+dz*rz)*invD
+      if(dotR>0.08)occPR+=baseW*(dotR-0.08)
+      else if(dotR<-0.08)occMR+=baseW*(-dotR-0.08)
+      const dotV=(dx*vx+dy*vy+dz*vz)*invD
+      if(dotV>0.08)occPV+=baseW*(dotV-0.08)
+      else if(dotV<-0.08)occMV+=baseW*(-dotV-0.08)
+    }
+    const aoPR=clamp(Math.exp(-1.15*occPR),0.40,1)
+    const aoMR=clamp(Math.exp(-1.15*occMR),0.40,1)
+    const aoPV=clamp(Math.exp(-1.15*occPV),0.40,1)
+    const aoMV=clamp(Math.exp(-1.15*occMV),0.40,1)
     const v3=allSampleVert[k]*3
     const inX=inwardDir[v3], inY=inwardDir[v3+1], inZ=inwardDir[v3+2]
     const base=k*sides

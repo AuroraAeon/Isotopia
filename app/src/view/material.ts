@@ -140,7 +140,6 @@ const fragmentShader = `
    }else{
      float contact = clamp(vField.y, 0.0, 1.0);
      aoVal *= 1.0 - 0.18 * contact * contact;
-     pigment *= 0.985 + 0.015 * sin(vField.x * 628.3185);
    }
 
    // Jimenez multi-bounce warm color AO from per-vertex two-sided 3D surfel occlusion

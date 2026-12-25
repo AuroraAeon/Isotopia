@@ -229,10 +229,11 @@ test('port smoothness contract: continuous curvature without elbows across knots
   const raw935 = parse('AABaBBCbbDcBDC')
   const red935 = surface(raw935.n, reduceBands(raw935.generators, raw935.n, 1).bands.map((b) => ({ i: b.i, j: b.j, twist: b.sign })))
   for (const [label, s, maxDeg, maxKr] of [
-    ['AAA', parse('AAA'), 8.5, 0.30],
-    ['AbAb', parse('AbAb'), 8.5, 0.30],
-    ['AAABaB', parse('AAABaB'), 12.5, 0.45],
-    ['9_35 reduced', red935, 12.5, 0.45],
+    ['AAA', parse('AAA'), 3.5, 0.12],
+    ['AbAb', parse('AbAb'), 3.5, 0.12],
+    ['AAABaB', parse('AAABaB'), 4.0, 0.15],
+    ['9_35 reduced', red935, 4.5, 0.16],
+    ['10_120 original', parse('AABacbADCBBCCD'), 6.8, 0.34],
   ]) {
     const g = buffers(build(s, defaults))
     const { maxTurnDeg, maxKappaR } = measureBoundarySmoothness(g)
@@ -243,14 +244,138 @@ test('port smoothness contract: continuous curvature without elbows across knots
   for (const word of ['AAA', 'AbAb']) {
     const g = buffers(build(parse(word), { ...defaults, smooth: 0 }))
     const { maxTurnDeg, maxKappaR } = measureBoundarySmoothness(g)
-    assert.ok(maxTurnDeg < 12.0, `${word} (smooth=0): maxTurnDeg=${maxTurnDeg.toFixed(2)} >= 12.0`)
-    assert.ok(maxKappaR < 0.60, `${word} (smooth=0): maxKappaR=${maxKappaR.toFixed(3)} >= 0.60`)
+    assert.ok(maxTurnDeg < 5.0, `${word} (smooth=0): maxTurnDeg=${maxTurnDeg.toFixed(2)} >= 5.0`)
+    assert.ok(maxKappaR < 0.22, `${word} (smooth=0): maxKappaR=${maxKappaR.toFixed(3)} >= 0.22`)
   }
 
   for (const layout of layouts) {
     const g = buffers(build(parse('AbAb'), { ...defaults, layout }))
     const { maxKappaR } = measureBoundarySmoothness(g)
-    assert.ok(maxKappaR < 0.75, `AbAb (${layout}): maxKappaR=${maxKappaR.toFixed(3)} >= 0.75`)
+    assert.ok(maxKappaR < 0.30, `AbAb (${layout}): maxKappaR=${maxKappaR.toFixed(3)} >= 0.30`)
+  }
+})
+
+test('buffers() audit regressions: verified Taubin guard, unified vertex allocation, nUp>=2 corner anti-flip, and radius=0 AO', () => {
+  const makeModel = ({ positions, faces, loops, owner, radius = 0.05, quality = 2 }) => ({
+    positions: new Float32Array(positions),
+    faces: new Uint32Array(faces),
+    loops: loops.map((l) => new Uint32Array(l)),
+    owner: new Int32Array(owner ?? new Array(faces.length / 3).fill(0)),
+    radius,
+    quality,
+    parts: 1,
+    chi: 1,
+    genus: 0,
+    buildTime: 0,
+    timings: { parseMs: 0, reduceMs: 0, buildMs: 0, smoothMs: 0, refineMs: 0, bufferMs: 0, totalMs: 0 },
+  })
+
+  // P0-1: Skinny & 3D twisted boundary triangles where Taubin backtracking fails orientation/area guard
+  // must reject the move cleanly rather than committing an unverified alpha = 0.03125 step.
+  {
+    const g = buffers(makeModel({
+      positions: [0, 0, 0, 0.5, 0.25, 0, 1, 0, 0, 0.5, -0.5, 0, 0.5, 0.249, 0],
+      faces: [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
+      loops: [[0, 1, 2, 3]],
+      radius: 0.05,
+    }))
+    for (let fi = 0; fi < g.faces.length; fi += 3) {
+      const a = g.faces[fi] * 3, b = g.faces[fi + 1] * 3, c = g.faces[fi + 2] * 3
+      const nz = (g.positions[b] - g.positions[a]) * (g.positions[c + 1] - g.positions[a + 1]) -
+        (g.positions[b + 1] - g.positions[a + 1]) * (g.positions[c] - g.positions[a])
+      assert.ok(nz < -1e-10, `P0-1: face ${fi / 3} flipped or degenerated (nz=${nz})`)
+    }
+    const gTwist = buffers(makeModel({
+      positions: [-1, 0, 0, 0, 0, 0, 0.05, 0.008, 0, 0.5, 0.8, 0.9, -0.5, 0.8, -0.9, 0, 0.35, 0],
+      faces: [0, 1, 5, 1, 2, 5, 2, 3, 5, 3, 4, 5, 4, 0, 5],
+      loops: [[0, 1, 2, 3, 4]],
+      radius: 0.08,
+    }))
+    assertFiniteUnitNormals(gTwist.normals, 'P0-1 twisted slender normals')
+  }
+
+  // P0-2: Shifted mesh far from origin (including tiny minChord-adjacent edge) + duplicate boundary edge guard
+  {
+    const ox = 100, oy = 100, oz = 100
+    const positions = [ox, oy, oz, ox + 1, oy, oz, ox + 1, oy + 1, oz, ox, oy + 1, oz, ox + 0.5, oy + 0.5, oz]
+    const faces = [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]
+    const g = buffers(makeModel({ positions, faces, loops: [[0, 1, 2, 3]], radius: 0.05 }))
+    assert.ok(g.min[0] > 99 && g.min[1] > 99 && g.min[2] > 99, `P0-2: min polluted by origin ${g.min}`)
+    assert.ok(g.boundingRadius < 5, `P0-2: boundingRadius inflated ${g.boundingRadius}`)
+    // Shifted micro-scale mesh well above Float32 ULP at offset=10: zero trailing (0,0,0) leakage
+    const mx = 10, eps = 2e-4
+    const gMicro = buffers(makeModel({
+      positions: [mx, mx, mx, mx + eps, mx, mx, mx + eps, mx + eps, mx, mx, mx + eps, mx, mx + 0.5 * eps, mx + 0.5 * eps, mx],
+      faces,
+      loops: [[0, 1, 2, 3]],
+      radius: 1e-5,
+    }))
+    assert.ok(gMicro.min[0] > 9.9 && gMicro.min[1] > 9.9 && gMicro.min[2] > 9.9, `P0-2 micro: min polluted by origin ${gMicro.min}`)
+    assert.ok(gMicro.boundingRadius < 1e-2, `P0-2 micro: boundingRadius inflated ${gMicro.boundingRadius}`)
+    assert.throws(
+      () => buffers(makeModel({ positions, faces, loops: [[0, 1, 2, 3], [0, 1, 2, 3]], radius: 0.05 })),
+      /Duplicate boundary edge/,
+    )
+  }
+
+  // P0-3: Ear/corner triangles with nUp === 2 (right ear & 11.4° acute needle dart) and nUp === 3 (single triangle)
+  // must preserve positive orientation and exact conformal alignment between surface loop and tube centerline.
+  {
+    const assertConformalPositive = (g, label) => {
+      for (let fi = 0; fi < g.faces.length; fi += 3) {
+        const a = g.faces[fi] * 3, b = g.faces[fi + 1] * 3, c = g.faces[fi + 2] * 3
+        const nz = (g.positions[b] - g.positions[a]) * (g.positions[c + 1] - g.positions[a + 1]) -
+          (g.positions[b + 1] - g.positions[a + 1]) * (g.positions[c] - g.positions[a])
+        assert.ok(nz > 1e-10, `${label}: face ${fi / 3} flipped or degenerated (nz=${nz})`)
+      }
+      const sides = g.tube.sides, loop = g.loops[0]
+      let maxErr = 0
+      for (let k = 0; k < loop.length; k++) {
+        let cx = 0, cy = 0, cz = 0
+        for (let j = 0; j < sides; j++) {
+          const o = (k * sides + j) * 3
+          cx += g.tube.vertices[o]; cy += g.tube.vertices[o + 1]; cz += g.tube.vertices[o + 2]
+        }
+        const v3 = loop[k] * 3
+        const err = Math.hypot(cx / sides - g.positions[v3], cy / sides - g.positions[v3 + 1], cz / sides - g.positions[v3 + 2])
+        if (err > maxErr) maxErr = err
+      }
+      assert.ok(maxErr < 1e-5, `${label}: tube centerline diverged from surface loop (maxErr=${maxErr})`)
+    }
+    assertConformalPositive(buffers(makeModel({
+      positions: [0, 1, 0, 0, 0, 0, 1, 0, 0, 1.5, 1.5, 0],
+      faces: [0, 1, 2, 0, 2, 3],
+      loops: [[0, 1, 2, 3]],
+      radius: 0.05,
+    })), 'P0-3 (right-ear nUp=2)')
+    assertConformalPositive(buffers(makeModel({
+      positions: [0, 0, 0, 0.1, 1, 0, -0.1, 1, 0, 0, 1.15, 0],
+      faces: [0, 1, 2, 2, 1, 3],
+      loops: [[0, 1, 3, 2]],
+      radius: 0.05,
+    })), 'P0-3 (acute-dart nUp=2)')
+    assertConformalPositive(buffers(makeModel({
+      positions: [0, 0, 0, 1, 0, 0, 0, 0.18, 0],
+      faces: [0, 1, 2],
+      loops: [[0, 1, 2]],
+      radius: 0.05,
+    })), 'P0-3 (thin-tri nUp=3)')
+  }
+
+  // P0-4: Defensive radius = 0 with a vertex coinciding with the surfel centroid (d2 === 0) never produces NaN
+  {
+    const g0 = buffers(makeModel({
+      positions: [-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0, 0, 0, 0],
+      faces: [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
+      loops: [[0, 1, 2, 3]],
+      radius: 0,
+    }))
+    assertFiniteArray(g0.ao, 'P0-4 surface ao')
+    assertFiniteArray(g0.tube.ao, 'P0-4 tube ao')
+    assertFiniteArray(g0.field, 'P0-4 surface field')
+    assertFiniteArray(g0.tube.field, 'P0-4 tube field')
+    assertFiniteUnitNormals(g0.normals, 'P0-4 surface normals')
+    assertFiniteUnitNormals(g0.tube.normals, 'P0-4 tube normals')
   }
 })
 
