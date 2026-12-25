@@ -1,0 +1,43 @@
+# Isotopia
+
+Isotopia is an interactive 3D topology studio for braids, knots, links, and orientable Seifert surfaces. It combines an Artin/ribbon braid parser, a bounded BKL/flype low-genus bandsearch engine, exact dual-path Alexander and Jones polynomial invariants, and a real-time WebGL 2 / CPU software Seifert surface renderer for both the web (`app/`) and native Windows WebView2 (`desktop/`) targets.
+
+## Highlights
+
+- **Helicoidal-Saddle Seifert Surface Geometry**: Tilted band ports carry helical pitch smoothly across disks while empty disk lobes recess into catenary saddle waists with elevation waves, eliminating flat pancake plates and localized boundary twist clustering.
+- **Harmonic Topological Field & Studio Shading**: Computes a per-vertex harmonic distance-to-boundary and smoothed mean curvature field (`field`), pairing rim-to-basin glaze gradients, curvature sheen, and anti-aliased harmonic Morse isolines with satin-metallic/anodized boundary cords, two-sided 3D surfel ambient occlusion, and 3-zone analytic studio reflections.
+- **Exact Invariants & Low-Genus Bandsearch**: Dual-path reduced Burau Alexander polynomials, Temperley–Lieb Jones polynomials, pairwise linking matrices, projection crossing bounds (`arXiv:2612.10656v1`), HFK rank bounds (`arXiv:2504.13005v2`, `arXiv:2610.16539`), homogeneous braid primeness (`arXiv:2408.15730`), and bounded BKL/flype band reduction with exportable `BandsearchRecord` JSON (`*-moves.json`).
+- **Robust Runtime**: Off-thread Web Worker construction, damped fairing with bounded fixed-point revert cascade, Loop subdivision, automatic CPU software fallback, live WebGL 2 context-loss recovery, and strict origin/CSP isolation in the Windows WebView2 shell (`Isotopia.exe`).
+
+## Repository Layout
+
+- `app/` — Vite + React 19 + TypeScript + Three.js WebGL 2 application, Web Worker geometry/invariant pipeline, 249-knot catalog (`app/src/catalog.json`), and Node/Playwright test & benchmark suites.
+- `desktop/` — Rust WebView2 native Windows desktop shell embedding `app/dist/` as `Isotopia.exe` with strict origin/CSP policies and smoke verification.
+- `docs/` — Mathematical references covering the 249-knot catalog (`docs/catalog.md`), BKL bandsearch (`docs/reduction.md`), and exact Alexander/Jones/HFK invariants (`docs/invariants.md`).
+
+## Commands
+
+```powershell
+# Typecheck and build production web bundle
+Set-Location app
+pnpm install
+pnpm run build
+
+# Run unit, math, reduction, invariant, visual contract, and 3D embedding tests
+pnpm test
+
+# Run performance benchmarks and headless Playwright browser E2E checks
+pnpm run bench
+pnpm run e2e
+
+# Desktop WebView2 tests, release build, and smoke probe (requires built app/dist)
+Set-Location ..\desktop
+cargo test --no-fail-fast
+cargo build --release
+cargo run --features smoke
+```
+
+## License
+
+Isotopia is released under the **MIT + NO CLAUDE License (MITNC-1.0)** — `SPDX-License-Identifier: LicenseRef-MITNC-1.0`. See [LICENSE](LICENSE) and https://mitnc.online/mit-no-claude for details.
+*(Note: MITNC-1.0 is a source-available license, not an OSI-approved Open Source license.)*
