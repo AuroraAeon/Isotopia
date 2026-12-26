@@ -1,7 +1,7 @@
-import type { Surface } from '../math/braid.ts'
+import type { Ribbon, Surface } from '../math/braid.ts'
 import { relax, refine } from './smooth.ts'
 
-export const layouts=['Classic','Tapered','Domes','Circular braid','Fan','Petals','Ribbon','Drum'] as const
+export const layouts=['Classic','Disk-band','Domes','Circular braid','Fan','Petals','Ribbon','Drum'] as const
 export type Layout=typeof layouts[number]
 export type Shape={layout:Layout; width:number; height:number; bow:number; taper:number; resolution:number; smooth:number; refine:number; repulsion:number}
 export const defaults:Shape={layout:'Classic',width:1,height:1,bow:1,taper:0,resolution:2,smooth:5,refine:0,repulsion:1}
@@ -14,46 +14,193 @@ export type StageTimings={
   bufferMs:number
   totalMs:number
 }
+export type SurfaceInfo={n:number; bands:Ribbon[]}
 export type Net={positions:Float32Array; faces:Uint32Array; loops:Uint32Array[]; owner:Int32Array}
-export type Model=Net & {radius:number; quality:number; parts:number; chi:number; genus:number; buildTime:number; timings:StageTimings}
+export type Model=Net & {radius:number; quality:number; parts:number; chi:number; genus:number; buildTime:number; timings:StageTimings; surfaceInfo?:SurfaceInfo}
 const tau=2*Math.PI
 export const maxFaces=420000
 
-/** Helicoidal-saddle Seifert surface builder.
- * One sculpted disk per lane, one ribbon per letter, sharing port joints by index.
- * Tilted ports carry helical pitch into the disks, and empty disk lobes recess
- * into inward saddle waists with smooth elevation waves for balanced 3D topology. */
+export type DiffeoParams={
+  alpha:number
+  beta:number
+  gamma:number
+}
+
+export type HomotopyParams={
+  gapFactor:number
+  diskScale:number
+  domeFactor:number
+  waistFactor:number
+  bulgeFactor:number
+  sz:number
+  tiltCap:number
+  waveScale:number
+  zeroSlopeTwist:number
+  narrowWidth:number
+  domedClear:number
+  planarRim:number
+  diffeo:DiffeoParams
+}
+
+export type BuildOverrides={
+  q?:number
+  rings?:number
+  diskSteps?:number[][]
+  bandDiags?:Uint8Array[]
+  planarDisks?:boolean
+  archBoost?:number
+  refineRounds?:number
+  relaxPush?:number
+  relaxCycles?:number
+  outMeta?:{diskSteps?:number[][]; bandDiags?:Uint8Array[]; levels?:Float64Array}
+}
+
+const clamp01=(v:number)=>v<0?0:v>1?1:v
+const smoother=(v:number)=>{const t=clamp01(v); return t*t*t*(10-15*t+6*t*t)}
+
+export function normalizeLayout(raw:string):Layout{
+  return raw==='Tapered'?'Disk-band':(raw as Layout)
+}
+
+export function layoutToHomotopyParams(rawLayout:Layout|string):HomotopyParams{
+  const layout=normalizeLayout(String(rawLayout))
+  const fan=layout==='Fan'||layout==='Petals'
+  const domed=layout==='Domes'||layout==='Petals'
+  const diskBand=layout==='Disk-band'
+  return {
+    gapFactor:domed?1.65:layout==='Circular braid'?.66:diskBand?1.42:1.38,
+    diskScale:layout==='Circular braid'?.98:diskBand||layout==='Drum'||layout==='Ribbon'?.90:.85,
+    domeFactor:domed?.38:layout==='Drum'?.14:diskBand||layout==='Ribbon'?0:.075,
+    waistFactor:layout==='Circular braid'||diskBand?0:layout==='Drum'?.14:layout==='Ribbon'?.18:(domed||fan)?.24:.34,
+    bulgeFactor:layout==='Circular braid'||diskBand?.46:layout==='Ribbon'?.64:.92,
+    sz:diskBand?0:layout==='Ribbon'?.36:.48,
+    tiltCap:layout==='Circular braid'||layout==='Ribbon'||diskBand?0:.15,
+    waveScale:diskBand?0:1,
+    zeroSlopeTwist:diskBand?1:0,
+    narrowWidth:layout==='Circular braid'||layout==='Ribbon'?1:0,
+    domedClear:domed?1:0,
+    planarRim:diskBand?1:0,
+    diffeo:{
+      alpha:fan?1:0,
+      beta:layout==='Drum'?1:0,
+      gamma:layout==='Ribbon'?1:0,
+    },
+  }
+}
+
+function blendDiffeoWeight(w0:number,w1:number,s:number):number{
+  if(w0>0&&w1>0)return w0+(w1-w0)*s
+  if(w0>0&&w1===0)return w0*smoother(1-clamp01(s/0.55))
+  if(w0===0&&w1>0)return w1*smoother(clamp01((s-0.45)/0.55))
+  return 0
+}
+
+export function interpolateHomotopyParams(a:HomotopyParams,b:HomotopyParams,t:number):HomotopyParams{
+  const s=smoother(t)
+  const mix=(x:number,y:number)=>x+(y-x)*s
+  return {
+    gapFactor:mix(a.gapFactor,b.gapFactor),
+    diskScale:mix(a.diskScale,b.diskScale),
+    domeFactor:mix(a.domeFactor,b.domeFactor),
+    waistFactor:mix(a.waistFactor,b.waistFactor),
+    bulgeFactor:mix(a.bulgeFactor,b.bulgeFactor),
+    sz:mix(a.sz,b.sz),
+    tiltCap:mix(a.tiltCap,b.tiltCap),
+    waveScale:mix(a.waveScale,b.waveScale),
+    zeroSlopeTwist:mix(a.zeroSlopeTwist,b.zeroSlopeTwist),
+    narrowWidth:mix(a.narrowWidth,b.narrowWidth),
+    domedClear:mix(a.domedClear,b.domedClear),
+    planarRim:mix(a.planarRim,b.planarRim),
+    diffeo:{
+      alpha:blendDiffeoWeight(a.diffeo.alpha,b.diffeo.alpha,s),
+      beta:blendDiffeoWeight(a.diffeo.beta,b.diffeo.beta,s),
+      gamma:blendDiffeoWeight(a.diffeo.gamma,b.diffeo.gamma,s),
+    },
+  }
+}
+
+export function applyDiffeo(positions:Float32Array,diffeo:DiffeoParams,rr:number):void{
+  const {alpha,beta,gamma}=diffeo
+  if(!(alpha>0||beta>0||gamma>0))return
+  const phiRoll=(1-alpha)*(Math.PI*.5)
+  const cR=Math.cos(phiRoll), sR=Math.sin(phiRoll)
+  for(let a=0;a<positions.length;a+=3){
+    let x=positions[a], y=positions[a+1], z=positions[a+2]
+    if(gamma>0){
+      x=x+0.94*gamma*z
+      z=z*(1-0.43*gamma)
+    }
+    if(beta>0){
+      const theta=0.48*beta*z
+      const cT=Math.cos(theta), sT=Math.sin(theta)
+      const nx=x*cT-y*sT, ny=x*sT+y*cT
+      x=nx; y=ny; z=z*(1-0.25*beta)
+    }
+    if(alpha>0){
+      const b=(z*alpha)/rr
+      const halfB=0.5*b
+      const sincB=Math.abs(b)<1e-4?1-(b*b)/6:Math.sin(b)/b
+      const sincHalf=Math.abs(halfB)<1e-4?1-(halfB*halfB)/6:Math.sin(halfB)/halfB
+      const X=x*Math.cos(b)-0.5*z*b*sincHalf*sincHalf
+      const Y=z*sincB+x*Math.sin(b)
+      const Z=-y
+      x=X
+      y=Y*cR-Z*sR
+      z=Y*sR+Z*cR
+    }
+    positions[a]=x; positions[a+1]=y; positions[a+2]=z
+  }
+}
+
+export function computeDimsForQuality(q:number,domed:boolean){
+  return {
+    cols:q===1?2:2*q+2,
+    rings:domed?(q===1?4:4*q+2):(q===1?2:3*q+1),
+    stepMul:q>=2?12+4*q:6+4*q,
+  }
+}
+
+/** Helicoidal-saddle / Bennequin Disk-Band Seifert surface builder.
+ * One sculpted or planar circular disk per lane, one ribbon per letter, sharing port joints by index. */
 export function build(s:Surface,opts:Shape=defaults):Model {
+  const layout=normalizeLayout(opts.layout as string)
+  const normOpts:Shape={...opts,layout}
+  return buildFrame(s,normOpts,layoutToHomotopyParams(layout),{planarDisks:layout==='Disk-band'})
+}
+
+export function buildFrame(s:Surface,opts:Shape,params:HomotopyParams,overrides?:BuildOverrides):Model {
   const start=performance.now()
   const {bands,n,orientation}=s, m=bands.length
-  const {layout,width,height,bow,taper,resolution,smooth,repulsion}=opts
-  if(!layouts.includes(layout)||![width,height,bow,taper,resolution,smooth,repulsion,opts.refine].every(Number.isFinite)||
+  const layout=normalizeLayout(opts.layout as string)
+  const {width,height,bow,taper,resolution,smooth,repulsion}=opts
+  const refineCount=overrides?.refineRounds??opts.refine
+  if(!layouts.includes(layout)||![width,height,bow,taper,resolution,smooth,repulsion,refineCount].every(Number.isFinite)||
     width<.35||width>1.55||height<.6||height>1.65||bow<.5||bow>1.6||Math.abs(taper)>.8||
     !Number.isInteger(resolution)||resolution<1||resolution>4||!Number.isInteger(smooth)||smooth<0||smooth>8||
-    !Number.isInteger(opts.refine)||opts.refine<0||opts.refine>3||repulsion<0||repulsion>3)throw Error('Invalid geometry parameters')
-  const fan=layout==='Fan'||layout==='Petals', domed=layout==='Domes'||layout==='Petals'
-  const gap=(domed?1.65:layout==='Circular braid'?.66:1.38)*height
+    !Number.isInteger(refineCount)||refineCount<0||refineCount>3||repulsion<0||repulsion>3)throw Error('Invalid geometry parameters')
+  const domed=params.domedClear>=0.5
+  const gap=params.gapFactor*height
   const slot=tau/Math.max(m,3), phase=(m===4?Math.PI/4:0)
   const slotCap=slot*(.28+.10*Math.min(1,3/Math.max(m,3)))
   const half=Math.min(slotCap,.31*gap,.62,slot*.27*width)
   const portHalf=half+Math.min(half*.22,Math.max(0,(slotCap-half)*.5))
-  const bulge=(layout==='Circular braid'?.46:layout==='Ribbon'?.64:.92)*bow
+  const bulge=params.bulgeFactor*bow
   const incident:number[][]=Array.from({length:n},()=>[])
   for(let k=0;k<m;k++) {
     incident[bands[k].i-1].push(2*k)
     incident[bands[k].j-1].push(2*k+1)
   }
-  const diskScale=m===0?1:(layout==='Circular braid'?.98:layout==='Tapered'?.94:layout==='Drum'?.90:layout==='Ribbon'?.90:.85)
-  const baseR=(d:number)=>(incident[d].length===0?1:diskScale)*(1+(layout==='Tapered'?.32:0)*(1-2*d/Math.max(1,n-1)))
+  const diskScale=m===0?1:params.diskScale
+  const baseR=(d:number)=>incident[d].length===0?1:diskScale
   const levels=new Float64Array(n)
   for(let d=0;d<n;d++)levels[d]=((n-1)/2-d)*gap
 
-  let q=resolution
-  const makeDims=(qq:number)=>({
-    cols:qq===1?2:2*qq+2,
-    rings:domed?(qq===1?4:4*qq+2):(qq===1?2:3*qq+1),
-    stepMul:qq>=2?12+4*qq:6+4*qq,
-  })
+  let q=overrides?.q??resolution
+  const makeDims=(qq:number)=>{
+    const baseDims=computeDimsForQuality(qq,domed)
+    if(overrides?.rings!==undefined)return {...baseDims,rings:overrides.rings}
+    return baseDims
+  }
   const estimate=(qq:number)=>{
     const {cols,rings,stepMul}=makeDims(qq)
     let fTotal=0
@@ -70,12 +217,14 @@ export function build(s:Surface,opts:Shape=defaults):Model {
       const {i,j,twist}=bands[k]
       fTotal+=2*cols*(stepMul*Math.abs(twist)+2*(j-i-1))
     }
-    return 4**opts.refine*fTotal
+    return 4**refineCount*fTotal
   }
-  while(q>1&&estimate(q)>maxFaces)q--
+  if(overrides?.q===undefined){
+    while(q>1&&estimate(q)>maxFaces)q--
+  }
   const {cols,rings,stepMul}=makeDims(q)
   const angles=(k:number)=>phase+tau*k/Math.max(1,m)
-  const sz=layout==='Ribbon'?.36:.48
+  const sz=params.sz
 
   // Local angular clearance per port on its incident disk, guaranteeing >= 38% gap breathing room for smooth U-turns.
   const portLocalHalf=new Float64Array(2*m)
@@ -104,27 +253,30 @@ export function build(s:Surface,opts:Shape=defaults):Model {
   const bZSeam=new Float64Array(2*m), bSlope=new Float64Array(2*m), bTiltShare=new Float64Array(2*m)
   let tube=Math.max(1e-4,Math.min(.038,.21*half,.22*Math.max(.0001,slot-2*half)))
 
-  const tiltCap=layout==='Circular braid'||layout==='Ribbon'?0:.15
+  const tiltCap=params.tiltCap
+  const archBoost=overrides?.archBoost??0
   for(let k=0;k<m;k++){
     const {i,j,twist}=bands[k], absT=Math.abs(twist)
-    const widthCap=absT===1&&layout!=='Circular braid'&&layout!=='Ribbon'
-      ?Math.min(.30*gap,.34*bulge,.40)
-      :Math.min(.27*gap,.30*bulge,.38)/Math.sqrt(absT)
+    const stdCap=absT===1?Math.min(.30*gap,.34*bulge,.40):Math.min(.27*gap,.30*bulge,.38)/Math.sqrt(absT)
+    const narCap=Math.min(.27*gap,.30*bulge,.38)/Math.sqrt(absT)
+    const widthCap=stdCap*(1-params.narrowWidth)+narCap*params.narrowWidth
     const localCap=Math.min(portLocalHalf[2*k],portLocalHalf[2*k+1])
     const halfWidthK=Math.min(Math.sin(Math.min(half,localCap*1.05)),widthCap)
-    let archK=Math.max(bulge,halfWidthK*1.75,j-i>1?.88+.16*Math.min(6,j-i-1):0)
+    let archK=Math.max(bulge,halfWidthK*1.75,j-i>1?.88+.16*Math.min(6,j-i-1):0)+archBoost
     const stepsK=stepMul*absT+2*(j-i-1)
     const spanZ=Math.abs(levels[i-1]-levels[j-1]), dRout=Math.PI*archK
     const tanPsi0=Math.min(.48,(sz*spanZ)/Math.max(1e-4,dRout))
-    const useCat=absT===1&&layout!=='Circular braid'
+    const catBlend=absT===1?(1-params.narrowWidth)*(1-params.planarRim):0
     for(let end=0;end<2;end++){
       const pIdx=2*k+end, d=end===0?i-1:j-1, rDisk=baseR(d)
       const maxLocalW=rDisk*Math.sin(portLocalHalf[pIdx])
       const wBase=Math.min(rDisk*Math.sin(portHalf),maxLocalW,halfWidthK*1.08)
-      const wSeam=useCat?Math.max(wBase,Math.min(maxLocalW,halfWidthK*1.18,.35*rDisk)):wBase
+      const wCat=Math.max(wBase,Math.min(maxLocalW,halfWidthK*1.18,.35*rDisk))
+      const wSeam=wBase*(1-catBlend)+wCat*catBlend
       const thetaW=Math.asin(Math.min(.82,Math.max(1e-4,wSeam/rDisk)))
       const tiltS=absT===1?Math.min(tiltCap,.32*portLocalHalf[pIdx]):0
-      const rFlare=Math.max(Math.min(.065*rDisk,.14*archK),wSeam*Math.sin(Math.PI*tiltS)+.02*rDisk)
+      const stdFlare=Math.max(Math.min(.065*rDisk,.14*archK),wSeam*Math.sin(Math.PI*tiltS)+.02*rDisk)
+      const rFlare=stdFlare*(1-params.planarRim)+(.03*rDisk)*params.planarRim
       const rSeam=rDisk*Math.cos(thetaW)+rFlare
       const dzMag=Math.min(.10*gap,(rSeam*tanPsi0)/3)
       const sigmaZ=end===0?-1:1
@@ -144,7 +296,7 @@ export function build(s:Surface,opts:Shape=defaults):Model {
           uD=Math.max(.06,Math.min(.94,uD-fU/Math.max(1e-4,dfU)))
         }
         const varyD=.5*(1-Math.cos(Math.PI*uD)), sinD=Math.max(.22,Math.sin(Math.PI*uD))
-        const needR=baseR(d)*1.12+halfWidthK+.075
+        const needR=baseR(d)*1.12+halfWidthK+.075+archBoost*.5
         const reqArch=(needR-(R0+(R1-R0)*varyD))/sinD
         if(reqArch>archK)archK=reqArch
       }
@@ -155,8 +307,8 @@ export function build(s:Surface,opts:Shape=defaults):Model {
     tube=Math.max(1e-4,Math.min(tube,.20*halfWidthK*(1-Math.max(0,taper)),.155*gap/absT))
   }
 
-  const h=(domed?.38:layout==='Drum'?.14:layout==='Ribbon'?0:.075)*gap
-  const waistFactor=layout==='Circular braid'?0:layout==='Drum'?.14:layout==='Ribbon'?.18:(domed||fan)?.24:.34
+  const h=params.domeFactor*gap
+  const waistFactor=params.waistFactor
 
   // Singularity-free C2 band evaluator: regularized meridian ruling prevents inner-edge swallowtail cusps
   // at u=0.5, and zero-derivative port width/twist blending guarantees exact C1 port tangents.
@@ -168,13 +320,16 @@ export function build(s:Surface,opts:Shape=defaults):Model {
     const wSeam0=bWSeam[p0], wSeam1=bWSeam[p1], thetaW0=bThetaW[p0], thetaW1=bThetaW[p1]
     const halfWidthK=bHalfWidth[k], arch=bArch[k]
     const alpha=Math.PI*u, vary=(1-Math.cos(alpha))*.5, hump=Math.sin(alpha), cosA=Math.cos(alpha)
-    let phi:number
+    let phiStd:number, phiZero:number
     if(absT===1){
       const d0=bTiltShare[p0], d1=bTiltShare[p1]
-      phi=Math.PI*twist*(d0+Math.max(.1,1-d0-d1)*vary)
+      phiStd=Math.PI*twist*(d0+Math.max(.1,1-d0-d1)*vary)
+      phiZero=Math.PI*twist*vary
     }else{
-      phi=Math.PI*twist*(u-Math.sin(tau*u)/(1.35*tau))
+      phiStd=Math.PI*twist*(u-Math.sin(tau*u)/(1.35*tau))
+      phiZero=Math.PI*twist*(u-Math.sin(tau*u)/tau)
     }
+    const phi=phiStd*(1-params.zeroSlopeTwist)+phiZero*params.zeroSlopeTwist
     const z=Z0+(Z1-Z0)*(sz*u+(1-sz)*vary)
     let r=R0+(R1-R0)*vary+arch*hump
     const run=arch*cosA+(R1-R0)*.5*hump
@@ -188,7 +343,8 @@ export function build(s:Surface,opts:Shape=defaults):Model {
     const w=(wEnd*(1-wBlend)+halfWidthK*wBlend)*(1-taper*wBlend)
     const rBaseDisk=r0+(r1-r0)*vary, thetaW=thetaW0+(thetaW1-thetaW0)*vary
     const absWr=Math.hypot(wr,1e-3)-1e-3
-    const minClear=rBaseDisk*Math.cos(thetaW)+w*absWr+(domed?.025:.008)*hump
+    const clearPad=.008*(1-params.domedClear)+.025*params.domedClear
+    const minClear=rBaseDisk*Math.cos(thetaW)+w*absWr+clearPad*hump
     if(u>0&&u<1){
       const diff=r-minClear
       if(diff<.08){
@@ -246,6 +402,7 @@ export function build(s:Surface,opts:Shape=defaults):Model {
     }else{
       const plans:GapPlan[]=new Array(row.length)
       ringLen=row.length*(cols+1)
+      const fixedRow=overrides?.diskSteps?.[d]
       for(let l=0;l<row.length;l++){
         const port=row[l], next=row[(l+1)%row.length]
         const [pAx,pAy,zA]=portExitPoint(port,true), [pBx,pBy,zB]=portExitPoint(next,false)
@@ -258,7 +415,7 @@ export function build(s:Surface,opts:Shape=defaults):Model {
         const cA=Math.cos(thetaA), sA=Math.sin(thetaA), cB=Math.cos(thetaA+Phi), sB=Math.sin(thetaA+Phi)
         const tAr=tAx*cA+tAy*sA, tAt=-tAx*sA+tAy*cA
         const tBr=tBx*cB+tBy*sB, tBt=-tBx*sB+tBy*cB
-        const steps=Math.max(q===1?4:3*q+1,Math.ceil(Phi*(q===1?3.5:4.5*q))+q+1)
+        const steps=fixedRow?fixedRow[l]:Math.max(q===1?4:3*q+1,Math.ceil(Phi*(q===1?3.5:4.5*q))+q+1)
         plans[l]={steps,thetaA,Phi,rA,rB,zA,zB,tAr,tAt,tAz,tBr,tBt,tBz}
         ringLen+=steps-1; diskEdges+=steps
       }
@@ -268,8 +425,12 @@ export function build(s:Surface,opts:Shape=defaults):Model {
     if(ringLen>maxRingLen)maxRingLen=ringLen
     vCount+=1+rings*ringLen; fCount+=(2*rings-1)*ringLen; eCount+=diskEdges
   }
+  if(overrides?.outMeta){
+    overrides.outMeta.diskSteps=diskGapPlans.map(pl=>pl.map(p=>p.steps))
+    overrides.outMeta.levels=levels
+  }
   for(let k=0;k<m;k++){const steps=bSteps[k]; vCount+=(steps-1)*(cols+1); fCount+=steps*2*cols; eCount+=2*steps}
-  if(fCount*4**opts.refine>maxFaces)throw RangeError('Mesh budget exceeded. Reduce refinement or shorten the word.')
+  if(fCount*4**refineCount>maxFaces)throw RangeError('Mesh budget exceeded. Reduce refinement or shorten the word.')
 
   const positions=new Float32Array(vCount*3), faces=new Uint32Array(fCount*3), owner=new Int32Array(fCount)
   const nextEdge=new Int32Array(vCount).fill(-1), joints=new Int32Array(2*m*(cols+1))
@@ -303,18 +464,20 @@ export function build(s:Surface,opts:Shape=defaults):Model {
         // Unified single-piece C-infinity cylindrical arc matching exact 3D port positions & tangents without internal splice kinks.
         const rMean=.5*(rA+rB)
         const arcSpan=Math.hypot(rMean*Phi,rB-rA,zB-zA)
-        const beta=Math.max(0,.82*(Phi-.72))
-        const speed=Math.min(arcSpan*1.02,rMean*(.52+.58*Math.min(Phi,2.2)))
+        const beta=.82*Math.max(0,Phi-.72)*(1-params.planarRim)+3.4*params.planarRim
+        const stdSpeed=Math.min(arcSpan*1.02,rMean*(.52+.58*Math.min(Phi,2.2)))
+        const rimSpeed=Math.min(arcSpan*.45,.42*rMean)
+        const speed=stdSpeed*(1-params.planarRim)+rimSpeed*params.planarRim
         const dR0=speed*tAr, dR1=speed*tBr
         const dT0=Math.max(0,Math.min(2.6*Phi,(speed*tAt)/rA))
         const dT1=Math.max(0,Math.min(2.6*Phi,(speed*tBt)/rB))
         const dZ0=speed*tAz, dZ1=speed*tBz
         const psiMid=.125*Math.exp(-.5*beta)
         const rHermMid=rMean+(dR0-dR1)*psiMid
-        const rWaist=row.length===1?r*.90:r*Math.max(.58,1-.74*waistFactor*Math.sin(Math.min(Phi*.5,Math.PI*.5)))
+        const rWaist=row.length===1?r*(.90*(1-params.planarRim)+1.0*params.planarRim):r*Math.max(.58,1-.74*waistFactor*Math.sin(Math.min(Phi*.5,Math.PI*.5)))
         const waistRamp=Phi>.80?Math.min(1,(Phi-.80)/1.35):0
         const extraWaist=Math.max(0,rHermMid-rWaist)*(waistRamp*waistRamp*(3-2*waistRamp))
-        const waveAmp=(row.length===1||Phi<1.15)?0:.082*gap*Math.min(1,(Phi-1.15)/1.25)*(d===0?1:d===n-1?-1:(l&1?1:-1))
+        const waveAmp=params.waveScale*((row.length===1||Phi<1.15)?0:.082*gap*Math.min(1,(Phi-1.15)/1.25)*(d===0?1:d===n-1?-1:(l&1?1:-1)))
         let prev=pAIdx
         for(let j=1;j<steps;j++){
           const u=j/steps, om=1-u, u2=u*u, om2=om*om
@@ -399,23 +562,34 @@ export function build(s:Surface,opts:Shape=defaults):Model {
   }
 
   let bandLast=new Int32Array(cols+1), bandCurr=new Int32Array(cols+1)
+  const outBandDiags=overrides?.outMeta?new Array<Uint8Array>(m):undefined
   for(let k=0;k<m;k++){
     const {i,twist}=bands[k], odd=Boolean(twist&1), rev=orientation[i-1]<0, p0=2*k, p1=2*k+1, steps=bSteps[k], j0=p0*(cols+1), j1=p1*(cols+1)
+    const fixedDiag=overrides?.bandDiags?.[k]
+    const diagRec=outBandDiags?(outBandDiags[k]=new Uint8Array(steps*cols)):undefined
     for(let l=0;l<=cols;l++)bandLast[l]=joints[j0+l]
     for(let v=1;v<=steps;v++){
       if(v===steps)for(let l=0;l<=cols;l++)bandCurr[l]=joints[j1+(odd?cols-l:l)]
       else{const u=v/steps; for(let l=0;l<=cols;l++){const [px,py,pz]=evalBand(k,u,2*l/cols-1); bandCurr[l]=addPoint(px,py,pz)}}
       for(let l=0;l<cols;l++){
         const a0=bandLast[l],b0=bandCurr[l],c0=bandCurr[l+1],d0=bandLast[l+1],a3=a0*3,b3=b0*3,c3=c0*3,d3=d0*3
-        const acx=positions[c3]-positions[a3],acy=positions[c3+1]-positions[a3+1],acz=positions[c3+2]-positions[a3+2]
-        const bdx=positions[d3]-positions[b3],bdy=positions[d3+1]-positions[b3+1],bdz=positions[d3+2]-positions[b3+2]
-        if(acx*acx+acy*acy+acz*acz<=bdx*bdx+bdy*bdy+bdz*bdz){addFace(a0,b0,c0,k,rev);addFace(a0,c0,d0,k,rev)}
+        let useAc:boolean
+        if(fixedDiag){
+          useAc=Boolean(fixedDiag[(v-1)*cols+l])
+        }else{
+          const acx=positions[c3]-positions[a3],acy=positions[c3+1]-positions[a3+1],acz=positions[c3+2]-positions[a3+2]
+          const bdx=positions[d3]-positions[b3],bdy=positions[d3+1]-positions[b3+1],bdz=positions[d3+2]-positions[b3+2]
+          useAc=acx*acx+acy*acy+acz*acz<=bdx*bdx+bdy*bdy+bdz*bdz
+        }
+        if(diagRec)diagRec[(v-1)*cols+l]=useAc?1:0
+        if(useAc){addFace(a0,b0,c0,k,rev);addFace(a0,c0,d0,k,rev)}
         else{addFace(a0,b0,d0,k,rev);addFace(b0,c0,d0,k,rev)}
       }
       addEdge(bandLast[0],bandCurr[0],rev); addEdge(bandCurr[cols],bandLast[cols],rev)
       const tmp=bandLast; bandLast=bandCurr; bandCurr=tmp
     }
   }
+  if(overrides?.outMeta&&outBandDiags)overrides.outMeta.bandDiags=outBandDiags
   const loops:Uint32Array[]=[]
   const loopScratch=new Uint32Array(eCount)
   for(let head=0;head<vCount;head++){
@@ -429,34 +603,38 @@ export function build(s:Surface,opts:Shape=defaults):Model {
     loops.push(loopScratch.slice(0,len))
   }
   if(loops.length!==s.count||vPtr!==vCount||fPtr!==fCount)throw Error('Boundary check failed')
-  if(fan||layout==='Drum'||layout==='Ribbon'){
-    const rr=Math.max(3.75,n*gap/3.6,n*gap/(1.85*Math.PI))
-    for(let a=0;a<positions.length;a+=3){
-      const x=positions[a], y=positions[a+1], z=positions[a+2]
-      if(fan){
-        const b=z/rr
-        positions[a]=(rr+x)*Math.cos(b)-rr; positions[a+1]=(rr+x)*Math.sin(b); positions[a+2]=-y
-      }else if(layout==='Drum'){
-        const theta=.48*z
-        positions[a]=x*Math.cos(theta)-y*Math.sin(theta); positions[a+1]=x*Math.sin(theta)+y*Math.cos(theta); positions[a+2]=z*.75
-      }else {positions[a]=x+.94*z; positions[a+2]=z*.57}
-    }
-  }
+  const rr=Math.max(3.75,n*gap/3.6,n*gap/(1.85*Math.PI))
+  applyDiffeo(positions,params.diffeo,rr)
   const buildMs=performance.now()-start
   let net:Net={positions,faces,owner,loops}
   let smoothMs=0
-  if(smooth){
+  const relaxCycles=overrides?.relaxCycles??smooth
+  const relaxPush=overrides?.relaxPush??repulsion
+  if(relaxCycles){
     const ts=performance.now()
-    relax(net,smooth,repulsion,tube)
+    relax(net,relaxCycles,relaxPush,tube,{
+      planarDisks:overrides?.planarDisks,
+      diskLevels:overrides?.planarDisks?levels:undefined,
+    })
     smoothMs=performance.now()-ts
   }
   let refineMs=0
-  if(opts.refine){
+  if(refineCount){
     const tr=performance.now()
-    for(let round=0;round<opts.refine;round++)net=refine(net)
+    for(let round=0;round<refineCount;round++)net=refine(net)
     refineMs=performance.now()-tr
   }
   const totalMs=performance.now()-start
   const timings:StageTimings={parseMs:0,reduceMs:0,buildMs,smoothMs,refineMs,bufferMs:0,totalMs}
-  return {...net,radius:tube,quality:q,chi:s.chi,parts:s.parts,genus:s.genus,buildTime:totalMs,timings}
+  return {
+    ...net,
+    radius:tube,
+    quality:q,
+    chi:s.chi,
+    parts:s.parts,
+    genus:s.genus,
+    buildTime:totalMs,
+    timings,
+    surfaceInfo:{n,bands:bands.map(b=>({i:b.i,j:b.j,twist:b.twist}))},
+  }
 }

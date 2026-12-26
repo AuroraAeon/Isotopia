@@ -11,23 +11,25 @@ pub enum Result {
     Failed,
 }
 
-pub fn install(
-    builder: WebViewBuilder<'_>,
-    proxy: EventLoopProxy<HostEvent>,
-) -> WebViewBuilder<'_> {
+pub fn install(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
     builder
         .with_incognito(true)
-        .with_ipc_handler(move |req| {
-            if !assets::internal(&req.uri().to_string()) {
-                return;
-            }
-            let result = match req.body().as_str() {
-                "isotopia-test:gpu" => Result::WebGl2,
-                "isotopia-test:cpu" => Result::Software,
-                "isotopia-test:error" => Result::Failed,
-                _ => return,
-            };
-            let _ = proxy.send_event(HostEvent::Probe(result));
-        })
         .with_initialization_script(include_str!("smoke.js"))
+}
+
+pub fn try_handle(body: &str, uri: &str, proxy: &EventLoopProxy<HostEvent>) -> bool {
+    if !body.starts_with("isotopia-test:") {
+        return false;
+    }
+    if !assets::internal(uri) {
+        return true;
+    }
+    let result = match body {
+        "isotopia-test:gpu" => Result::WebGl2,
+        "isotopia-test:cpu" => Result::Software,
+        "isotopia-test:error" => Result::Failed,
+        _ => return true,
+    };
+    let _ = proxy.send_event(HostEvent::Probe(result));
+    true
 }

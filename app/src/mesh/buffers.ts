@@ -2,24 +2,52 @@ import type { Model, StageTimings } from './model.ts'
 
 export type Tube={vertices:Float32Array; normals:Float32Array; faces:Uint32Array; group:Uint16Array; ao:Float32Array; field:Float32Array; sides:number}
 export type Geometry=Model & {tube:Tube; normals:Float32Array; ao:Float32Array; field:Float32Array; min:number[]; max:number[]; boundingRadius:number; vertexBytes:number}
+export type BufferOptions={segSubs?:Uint8Array[]; skipAoField?:boolean}
 const tau=Math.PI*2
 const MAX_TUBE_SAMPLES=28_000
 
 const clamp=(v:number,lo:number,hi:number)=>!(v>=lo)?lo:v>hi?hi:v
 
-// Parallel transport avoids a Frenet singularity on straight arcs. Distribute
-// the residual rotation over cumulative arc length to close the frame at the seam.
-export function buffers(model:Model):Geometry {
-  const t0=performance.now()
-  const {positions:p,faces:f,loops,owner,radius:r,quality}=model
+export function capSegSubs(segSubs:Uint8Array[],rawCount:number):Uint8Array[]{
+  if(rawCount>=MAX_TUBE_SAMPLES)return segSubs.map(s=>{const z=new Uint8Array(s.length); z.fill(1); return z})
+  let desiredExtra=0
+  for(let l=0;l<segSubs.length;l++){
+    const subs=segSubs[l]
+    for(let k=0;k<subs.length;k++)if(subs[k]>1)desiredExtra+=subs[k]-1
+  }
+  const out=segSubs.map(s=>s.slice())
+  if(rawCount+desiredExtra>MAX_TUBE_SAMPLES&&desiredExtra>0){
+    const budget=MAX_TUBE_SAMPLES-rawCount
+    const scale=budget/desiredExtra
+    let used=0
+    for(let l=0;l<out.length;l++){
+      const subs=out[l]
+      for(let k=0;k<subs.length;k++){
+        if(subs[k]>1){
+          const extra=Math.floor((subs[k]-1)*scale)
+          subs[k]=1+extra
+          used+=extra
+        }
+      }
+    }
+    if(used<budget){
+      for(let l=0;l<out.length&&used<budget;l++){
+        const subs=out[l]
+        for(let k=0;k<subs.length&&used<budget;k++){
+          if(subs[k]>1&&subs[k]<6){subs[k]++; used++}
+        }
+      }
+    }
+  }
+  return out
+}
 
+export function computeSegSubs(model:Pick<Model,'positions'|'loops'|'radius'>):Uint8Array[]{
+  const {positions:p,loops,radius:r}=model
   let rawCount=0
   for(let l=0;l<loops.length;l++)rawCount+=loops[l].length
-
   const segSubs:Uint8Array[]=new Array(loops.length)
-  const loopSamples=new Int32Array(loops.length)
   const minChord=Math.max(1e-6,0.08*r)
-  let desiredExtra=0
   for(let l=0;l<loops.length;l++){
     const loop=loops[l], len=loop.length
     const subs=new Uint8Array(len)
@@ -56,38 +84,25 @@ export function buffers(model:Model):Geometry {
         const byTurn=turn>0.030?Math.ceil(turn/0.036):1
         const maxSubForChord=d12<0.24*r?2:d12<0.45*r?4:5
         const sub=clamp(byLen>byTurn?byLen:byTurn,1,maxSubForChord)
-        if(sub>1){
-          subs[k]=sub
-          desiredExtra+=sub-1
-        }
+        if(sub>1)subs[k]=sub
       }
     }
     segSubs[l]=subs
   }
+  return capSegSubs(segSubs,rawCount)
+}
 
-  if(rawCount<MAX_TUBE_SAMPLES&&rawCount+desiredExtra>MAX_TUBE_SAMPLES){
-    const budget=MAX_TUBE_SAMPLES-rawCount
-    const scale=budget/desiredExtra
-    let used=0
-    for(let l=0;l<loops.length;l++){
-      const subs=segSubs[l]
-      for(let k=0;k<subs.length;k++){
-        if(subs[k]>1){
-          const extra=Math.floor((subs[k]-1)*scale)
-          subs[k]=1+extra
-          used+=extra
-        }
-      }
-    }
-    if(used<budget){
-      for(let l=0;l<loops.length&&used<budget;l++){
-        const subs=segSubs[l]
-        for(let k=0;k<subs.length&&used<budget;k++){
-          if(subs[k]>1&&subs[k]<6){subs[k]++; used++}
-        }
-      }
-    }
-  }
+// Parallel transport avoids a Frenet singularity on straight arcs. Distribute
+// the residual rotation over cumulative arc length to close the frame at the seam.
+export function buffers(model:Model,opts?:BufferOptions):Geometry {
+  const t0=performance.now()
+  const {positions:p,faces:f,loops,owner,radius:r,quality}=model
+
+  let rawCount=0
+  for(let l=0;l<loops.length;l++)rawCount+=loops[l].length
+
+  const segSubs:Uint8Array[]=opts?.segSubs?capSegSubs(opts.segSubs,rawCount):computeSegSubs(model)
+  const loopSamples=new Int32Array(loops.length)
 
   let totalSamples=0, maxSampleLen=0, upsampledEdgeCount=0
   for(let l=0;l<loops.length;l++){
@@ -888,6 +903,12 @@ export function buffers(model:Model):Geometry {
 
   // Intrinsic topological surface field: harmonic distance from boundary (x) and smoothed mean curvature magnitude (y).
   const surfField=new Float32Array(surfVertCount*2)
+  const surfAo=new Float32Array(surfVertCount*2)
+  const skipAoField=Boolean(opts?.skipAoField)
+  if(skipAoField){
+    surfAo.fill(1)
+    tubeAo.fill(1)
+  }else{
   const heavy=(surfVertCount+totalSamples*sides)>30_000
   {
     const vTriCount=new Uint32Array(surfVertCount)
@@ -954,7 +975,6 @@ export function buffers(model:Model):Geometry {
   }
 
   // Density-invariant two-sided 3D ambient occlusion via spatial-grid area-weighted surfels.
-  const surfAo=new Float32Array(surfVertCount*2)
   const dim=heavy?5:6
   const maxCells=dim*dim*dim
   const spanX=Math.max(1e-4,maxX-minX), spanY=Math.max(1e-4,maxY-minY), spanZ=Math.max(1e-4,maxZ-minZ)
@@ -1058,6 +1078,7 @@ export function buffers(model:Model):Geometry {
       tubeField[id2]=allSampleFrac[k]
       tubeField[id2+1]=dotIn>0?clamp(dotIn,0,1):0
     }
+  }
   }
 
   let vertexBytes=surfPositions.byteLength+normals.byteLength+surfFaces.byteLength+surfOwner.byteLength+surfAo.byteLength+surfField.byteLength+

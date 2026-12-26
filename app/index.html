@@ -4,18 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
+  <script src="./boot.js"></script>
   <meta name="theme-color" content="#f4f6f4" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#121816" media="(prefers-color-scheme: dark)">
   <title>Isotopia</title>
-  <script>
-   {
-    try {
-     const lang = localStorage.getItem('isotopia.lang');
-     const zh = lang ? lang !== 'en' : (navigator.language || '').toLowerCase().startsWith('zh');
-     document.documentElement.lang = zh ? 'zh-CN' : 'en';
-    } catch {}
-   }
-  </script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M8 19Q16-12 24 19T8 19Q-6 1 24 12T8 19' fill='none' stroke='%23006957' stroke-width='3'/%3E%3C/svg%3E">
  </head>
  <body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>

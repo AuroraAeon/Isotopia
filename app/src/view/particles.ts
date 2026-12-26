@@ -1,12 +1,13 @@
 import type { Geometry } from '../mesh/buffers.ts'
-import { tint, type Look } from './style.ts'
+import { tint, type Look, type TransitionMode, type TransitionReason } from './style.ts'
+
+export type { TransitionMode, TransitionReason }
 
 export const PARTICLE_BUDGET_GPU = 20_000
 export const PARTICLE_BUDGET_CPU = 5_000
 export const TRANSITION_SPEED_MIN = 0.25
 export const TRANSITION_SPEED_MAX = 4
 
-export type TransitionReason = 'none' | 'knot-switch' | 'braid-edit' | 'reduction-toggle'
 export type TransitionPhase = 'idle' | 'dissolving' | 'morphing' | 'settling'
 
 export type TransitionTiming = {
@@ -86,6 +87,14 @@ const PROFILES: Record<TransitionReason, TransitionProfile> = {
     meshFadeOutSeconds: 0.3,
     settleSeconds: 0.4,
     swirl: 0.28,
+  },
+  'layout-morph': {
+    flightSeconds: 0,
+    staggerSeconds: 0,
+    dissolveSeconds: 0,
+    meshFadeOutSeconds: 0,
+    settleSeconds: 0,
+    swirl: 0,
   },
   none: {
     flightSeconds: 0,
@@ -592,6 +601,313 @@ export function sampleKnotField(
           s3,
         )
       }
+    }
+  }
+
+  return {
+    count: n,
+    pos: posOut,
+    col: colOut,
+    delay: delayOut,
+    boundingRadius: rawRadius,
+  }
+}
+
+export function sampleDiffKnotField(
+  model: Geometry,
+  look: Look,
+  count: number,
+  seeds: Float32Array,
+  vertexWeights: Float32Array,
+): ParticleField {
+  const n = Math.max(0, Math.floor(count))
+  const rawRadius =
+    typeof model.boundingRadius === 'number' && Number.isFinite(model.boundingRadius) && model.boundingRadius >= 0
+      ? model.boundingRadius
+      : 0
+
+  if (n === 0) {
+    return {
+      count: 0,
+      pos: new Float32Array(0),
+      col: new Float32Array(0),
+      delay: new Float32Array(0),
+      boundingRadius: rawRadius,
+    }
+  }
+
+  const positions = model.positions
+  const faces = model.faces
+  const loops = model.loops
+  const fieldAttr = model.field
+  const vertCount = Math.floor(positions.length / 3)
+
+  if (!vertexWeights || vertexWeights.length < vertCount || vertCount === 0) {
+    return sampleKnotField(model, look, count, seeds)
+  }
+
+  let midX = 0
+  let midY = 0
+  let midZ = 0
+  if (
+    model.min &&
+    model.max &&
+    model.min.length >= 3 &&
+    model.max.length >= 3 &&
+    Number.isFinite(model.min[0] + model.min[1] + model.min[2] + model.max[0] + model.max[1] + model.max[2])
+  ) {
+    midX = 0.5 * (model.min[0] + model.max[0])
+    midY = 0.5 * (model.min[1] + model.max[1])
+    midZ = 0.5 * (model.min[2] + model.max[2])
+  } else {
+    let minX = Infinity, minY = Infinity, minZ = Infinity
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+    for (let i = 0; i < vertCount; i++) {
+      const o = i * 3
+      const x = positions[o], y = positions[o + 1], z = positions[o + 2]
+      if (!Number.isFinite(x + y + z)) continue
+      if (x < minX) minX = x; if (x > maxX) maxX = x
+      if (y < minY) minY = y; if (y > maxY) maxY = y
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+    }
+    if (Number.isFinite(minX + maxX)) {
+      midX = 0.5 * (minX + maxX)
+      midY = 0.5 * (minY + maxY)
+      midZ = 0.5 * (minZ + maxZ)
+    }
+  }
+
+  let effectiveRadius = rawRadius
+  if (effectiveRadius === 0) {
+    let maxSq = 0
+    for (let i = 0; i < vertCount; i++) {
+      const o = i * 3
+      const dx = positions[o] - midX
+      const dy = positions[o + 1] - midY
+      const dz = positions[o + 2] - midZ
+      const d2 = dx * dx + dy * dy + dz * dz
+      if (Number.isFinite(d2) && d2 > maxSq) maxSq = d2
+    }
+    effectiveRadius = Math.sqrt(maxSq)
+  }
+
+  const wantSurface = Boolean(look.surface || look.wire)
+  const wantBoundary = Boolean(look.boundary)
+
+  const faceCount = vertCount >= 3 ? Math.floor(faces.length / 3) : 0
+  let activeFaces: Uint32Array | null = null
+  let faceCdf: Float64Array | null = null
+  let activeFaceCount = 0
+  let totalAreaWeight = 0
+
+  if (wantSurface && faceCount > 0) {
+    activeFaces = new Uint32Array(faceCount)
+    faceCdf = new Float64Array(faceCount)
+    for (let f = 0; f < faceCount; f++) {
+      const o = f * 3
+      const a = faces[o]
+      const b = faces[o + 1]
+      const c = faces[o + 2]
+      if (a >= vertCount || b >= vertCount || c >= vertCount) continue
+      const wa = vertexWeights[a]
+      const wb = vertexWeights[b]
+      const wc = vertexWeights[c]
+      const w = (wa + wb + wc) / 3
+      if (!Number.isFinite(w) || w <= 0.05) continue
+      const a3 = a * 3, b3 = b * 3, c3 = c * 3
+      const abx = positions[b3] - positions[a3]
+      const aby = positions[b3 + 1] - positions[a3 + 1]
+      const abz = positions[b3 + 2] - positions[a3 + 2]
+      const acx = positions[c3] - positions[a3]
+      const acy = positions[c3 + 1] - positions[a3 + 1]
+      const acz = positions[c3 + 2] - positions[a3 + 2]
+      const cx = aby * acz - abz * acy
+      const cy = abz * acx - abx * acz
+      const cz = abx * acy - aby * acx
+      const len = Math.hypot(cx, cy, cz)
+      if (Number.isFinite(len) && len > 0) {
+        totalAreaWeight += 0.5 * len * w
+        activeFaces[activeFaceCount] = f
+        faceCdf[activeFaceCount] = totalAreaWeight
+        activeFaceCount++
+      }
+    }
+  }
+  const hasSurface = totalAreaWeight > 1e-6 && activeFaceCount > 0 && faceCdf !== null && activeFaces !== null
+
+  let segA: Uint32Array | null = null
+  let segB: Uint32Array | null = null
+  let segLoop: Uint16Array | null = null
+  let segCdf: Float64Array | null = null
+  let totalLenWeight = 0
+  let segCount = 0
+
+  if (wantBoundary && loops.length > 0) {
+    let rawSegs = 0
+    for (let l = 0; l < loops.length; l++) {
+      if (loops[l].length >= 2) rawSegs += loops[l].length
+    }
+    if (rawSegs > 0) {
+      segA = new Uint32Array(rawSegs)
+      segB = new Uint32Array(rawSegs)
+      segLoop = new Uint16Array(rawSegs)
+      segCdf = new Float64Array(rawSegs)
+      for (let l = 0; l < loops.length; l++) {
+        const loop = loops[l]
+        const len = loop.length
+        if (len < 2) continue
+        for (let k = 0; k < len; k++) {
+          const u = loop[k]
+          const v = loop[k + 1 < len ? k + 1 : 0]
+          if (u >= vertCount || v >= vertCount) continue
+          const wSeg = 0.5 * (vertexWeights[u] + vertexWeights[v])
+          if (!Number.isFinite(wSeg) || wSeg <= 0.05) continue
+          const u3 = u * 3, v3 = v * 3
+          const d = Math.hypot(
+            positions[v3] - positions[u3],
+            positions[v3 + 1] - positions[u3 + 1],
+            positions[v3 + 2] - positions[u3 + 2],
+          )
+          if (Number.isFinite(d) && d > 0) {
+            totalLenWeight += d * wSeg
+            segA[segCount] = u
+            segB[segCount] = v
+            segLoop[segCount] = l
+            segCdf[segCount] = totalLenWeight
+            segCount++
+          }
+        }
+      }
+    }
+  }
+  const hasBoundary = totalLenWeight > 1e-6 && segCount > 0 && segCdf !== null
+
+  if (!hasSurface && !hasBoundary) {
+    return sampleKnotField(model, look, count, seeds)
+  }
+
+  const posOut = new Float32Array(n * 4)
+  const colOut = new Float32Array(n * 4)
+  const delayOut = new Float32Array(n)
+
+  const scale = Math.min(12, Math.max(0.8, effectiveRadius))
+  const surfRadius = 0.0044 * scale
+  const boundRadius = 0.0064 * scale
+
+  const light = isLightGround(look.ground)
+  const ink: readonly [number, number, number] = light ? [0.075, 0.125, 0.11] : [0.925, 0.95, 0.94]
+  const frontRgb = legibleColor(hexRgb(look.front), light, ink)
+  const backRgb = legibleColor(hexRgb(look.twoSided ? look.back : look.front), light, ink)
+  const edgeRgb = legibleColor(hexRgb(look.edge), light, ink)
+  const tintRgbs = tint.map((h) => legibleColor(hexRgb(h), light, ink))
+  const componentPalette = [edgeRgb, ...tintRgbs]
+
+  const seedCount = Math.floor(seeds.length / 4)
+  const getSeed = (idx: number, comp: number): number => {
+    if (seedCount > 0) return seeds[(idx % seedCount) * 4 + comp]
+    return ((idx * 0.6180339887 + comp * 0.3819660113) % 1 + 1) % 1
+  }
+
+  let surfaceCount = 0
+  let boundaryCount = 0
+  if (hasSurface && hasBoundary) {
+    surfaceCount = Math.round(n * 0.68)
+    boundaryCount = n - surfaceCount
+  } else if (hasSurface) {
+    surfaceCount = n
+  } else {
+    boundaryCount = n
+  }
+
+  const hasField = fieldAttr && fieldAttr.length >= vertCount * 2
+  const surfBaseGlow = light ? 0.44 : 0.38
+  const boundGlow = light ? 0.78 : 0.68
+
+  const writeParticle = (
+    i: number,
+    px: number,
+    py: number,
+    pz: number,
+    radius: number,
+    rgb: readonly [number, number, number],
+    glow: number,
+    jitterSeed: number,
+  ): void => {
+    const o = i * 4
+    posOut[o] = Number.isFinite(px) ? px : midX
+    posOut[o + 1] = Number.isFinite(py) ? py : midY
+    posOut[o + 2] = Number.isFinite(pz) ? pz : midZ
+    posOut[o + 3] = radius
+    colOut[o] = rgb[0]
+    colOut[o + 1] = rgb[1]
+    colOut[o + 2] = rgb[2]
+    colOut[o + 3] = clamp(glow, 0.12, 1)
+    const dist = Math.hypot(posOut[o] - midX, posOut[o + 1] - midY, posOut[o + 2] - midZ)
+    const normDist = clamp(dist / scale, 0, 1)
+    delayOut[i] = clamp(0.65 * normDist + 0.35 * jitterSeed, 0, 1)
+  }
+
+  if (surfaceCount > 0 && faceCdf && activeFaces) {
+    const activeCdf = faceCdf.subarray(0, activeFaceCount)
+    for (let k = 0; k < surfaceCount; k++) {
+      const i = k
+      const s0 = getSeed(i, 0)
+      const s1 = getSeed(i, 1)
+      const s2 = getSeed(i, 2)
+      const s3 = getSeed(i, 3)
+
+      const targetArea = Math.min(totalAreaWeight - 1e-12, ((k + s0) / surfaceCount) * totalAreaWeight)
+      const activeIdx = binarySearchCdf(activeCdf, targetArea)
+      const fIdx = activeFaces[activeIdx]
+      const fo = fIdx * 3
+      const a = faces[fo]
+      const b = faces[fo + 1]
+      const c = faces[fo + 2]
+
+      const sq = Math.sqrt(clamp(s1, 0, 1))
+      const u = 1 - sq
+      const v = sq * clamp(s2, 0, 1)
+      const w = 1 - u - v
+
+      const a3 = a * 3, b3 = b * 3, c3 = c * 3
+      const px = u * positions[a3] + v * positions[b3] + w * positions[c3]
+      const py = u * positions[a3 + 1] + v * positions[b3 + 1] + w * positions[c3 + 1]
+      const pz = u * positions[a3 + 2] + v * positions[b3 + 2] + w * positions[c3 + 2]
+
+      let glow = surfBaseGlow
+      if (hasField) {
+        const uHarm = u * fieldAttr[a * 2] + v * fieldAttr[b * 2] + w * fieldAttr[c * 2]
+        const kCurv = u * fieldAttr[a * 2 + 1] + v * fieldAttr[b * 2 + 1] + w * fieldAttr[c * 2 + 1]
+        if (Number.isFinite(uHarm + kCurv)) {
+          glow = surfBaseGlow * (0.85 + 0.3 * (1 - clamp(uHarm)) + 0.15 * clamp(kCurv))
+        }
+      }
+      const rgb = s3 < 0.6 ? frontRgb : backRgb
+      writeParticle(i, px, py, pz, surfRadius, rgb, glow, s3)
+    }
+  }
+
+  if (boundaryCount > 0 && segCdf && segA && segB && segLoop) {
+    const activeCdf = segCdf.subarray(0, segCount)
+    for (let k = 0; k < boundaryCount; k++) {
+      const i = surfaceCount + k
+      const s0 = getSeed(i, 0)
+      const s1 = getSeed(i, 1)
+      const s3 = getSeed(i, 3)
+
+      const targetLen = Math.min(totalLenWeight - 1e-12, ((k + s0) / boundaryCount) * totalLenWeight)
+      const sIdx = binarySearchCdf(activeCdf, targetLen)
+      const u = segA[sIdx]
+      const v = segB[sIdx]
+      const l = segLoop[sIdx]
+      const tSeg = clamp(s1, 0, 1)
+      const u3 = u * 3, v3 = v * 3
+      const px = positions[u3] + (positions[v3] - positions[u3]) * tSeg
+      const py = positions[u3 + 1] + (positions[v3 + 1] - positions[u3 + 1]) * tSeg
+      const pz = positions[u3 + 2] + (positions[v3 + 2] - positions[u3 + 2]) * tSeg
+
+      const rgb = look.colors ? componentPalette[l % componentPalette.length] : edgeRgb
+      writeParticle(i, px, py, pz, boundRadius, rgb, boundGlow, s3)
     }
   }
 

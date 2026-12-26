@@ -17,11 +17,18 @@ function smoothstep(edge0:number,edge1:number,x:number){
  return t*t*(3-2*t)
 }
 
+export type SoftwareDiffOptions={
+ diffFade?:number
+ diffWeights?:Float32Array
+ tubeDiffWeights?:Float32Array
+}
+
 /** Depth-tested software fallback. Same mesh and view, per-face lighting. */
-export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,style:Look,band:number,meshAlpha=1){
+export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,style:Look,band:number,meshAlpha=1,diffOpts?:SoftwareDiffOptions){
  const {width:w,height:h}=ctx.canvas
  if(w<=0||h<=0)return
  const alpha=Number.isFinite(meshAlpha)?Math.min(1,Math.max(0,meshAlpha)):1
+ const diffFade=diffOpts?.diffFade!==undefined&&Number.isFinite(diffOpts.diffFade)?Math.min(1,Math.max(0,diffOpts.diffFade)):1
  if(alpha<=.001){
    if(typeof ctx.clearRect==='function')ctx.clearRect(0,0,w,h)
    return
@@ -80,9 +87,22 @@ export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,s
    const bgRo=bgR*invOpacity,bgGo=bgG*invOpacity,bgBo=bgB*invOpacity
    const wireMode=style.wire&&!pipe,drawSurface=pipe||style.surface
    const groupArr=tube.group,ownerArr=g.owner
+   const weights=pipe?diffOpts?.tubeDiffWeights:diffOpts?.diffWeights
 
    for(let a=0;a<tri.length;a+=3){
-     const t0=tri[a],i=t0*3,j=tri[a+1]*3,k=tri[a+2]*3
+     const t0=tri[a],t1=tri[a+1],t2=tri[a+2]
+     let triAlphaByte=alphaByte
+     if(weights&&diffFade<.999){
+       const w0=t0<weights.length?weights[t0]:1
+       const w1=t1<weights.length?weights[t1]:1
+       const w2=t2<weights.length?weights[t2]:1
+       const wAvg=Math.min(1,Math.max(0,(w0+w1+w2)/3))
+       const triFade=1-wAvg+wAvg*diffFade
+       if(triFade<=.002)continue
+       triAlphaByte=triFade>=.999?alphaByte:Math.round(alphaByte*triFade)
+       if(triAlphaByte<=0)continue
+     }
+     const i=t0*3,j=t1*3,k=t2*3
      const z0=screen[i+2],z1=screen[j+2],z2=screen[k+2]
      const minZ=z0<z1?(z0<z2?z0:z2):(z1<z2?z1:z2)
      const maxZ=z0>z1?(z0>z2?z0:z2):(z1>z2?z1:z2)
@@ -151,11 +171,11 @@ export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,s
              const minW=m<n?(m<l?m:l):(n<l?n:l)
              const line=minW<stroke
              if(!drawSurface&&!line)continue
-             depth[idx]=z
+             if(triAlphaByte>=128)depth[idx]=z
              const p4=idx*4
              if(line){pixels[p4]=red*.35;pixels[p4+1]=green*.35;pixels[p4+2]=blue*.35}
              else{pixels[p4]=red;pixels[p4+1]=green;pixels[p4+2]=blue}
-             pixels[p4+3]=alphaByte
+             pixels[p4+3]=triAlphaByte
            }else if(entered)break
          }
        }else{
@@ -163,9 +183,9 @@ export function software(ctx:CanvasRenderingContext2D,g:Geometry,camera:Camera,s
            if(m>=0&&n>=0&&l>=0){
              entered=true
              if(z<-1||z>depth[idx])continue
-             depth[idx]=z
+             if(triAlphaByte>=128)depth[idx]=z
              const p4=idx*4
-             pixels[p4]=red;pixels[p4+1]=green;pixels[p4+2]=blue;pixels[p4+3]=alphaByte
+             pixels[p4]=red;pixels[p4+1]=green;pixels[p4+2]=blue;pixels[p4+3]=triAlphaByte
            }else if(entered)break
          }
        }

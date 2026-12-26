@@ -1,3 +1,17 @@
-import {defineConfig} from 'vite'
+// @ts-ignore Node built-in available at Vite config runtime without @types/node
+import { readFileSync } from 'node:fs'
+import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
-export default defineConfig({base:'./',plugins:[react()],server:{host:'127.0.0.1',port:4173},build:{target:'es2022',assetsInlineLimit:120000,chunkSizeWarningLimit:1100},worker:{format:'es'}})
+
+const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }
+
+export default defineConfig({
+  base: './',
+  plugins: [react()],
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+  },
+  server: { host: '127.0.0.1', port: 4173 },
+  build: { target: 'es2022', assetsInlineLimit: 120000, chunkSizeWarningLimit: 1100 },
+  worker: { format: 'es' },
+})

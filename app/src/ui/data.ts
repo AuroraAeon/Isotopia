@@ -132,7 +132,14 @@ export function readProject(input: string): Project {
       }
       const val = record[k]
       if (typeof val !== typeof v) return reject()
-      if (typeof val === 'string' && (k === 'layout' ? !layouts.some(x => x === val) : !/^#[a-f0-9]{6}$/i.test(val))) return reject()
+      if (typeof val === 'string') {
+        if (k === 'layout') {
+          const normalized = val === 'Tapered' ? 'Disk-band' : val
+          if (!layouts.some(x => x === normalized)) return reject()
+          return [k, normalized]
+        }
+        if (!/^#[a-f0-9]{6}$/i.test(val)) return reject()
+      }
       if (typeof val === 'number') {
         const [min, max, integer] = numeric[k]
         if (!Number.isFinite(val) || val < min || val > max || (integer && !Number.isInteger(val))) return reject()

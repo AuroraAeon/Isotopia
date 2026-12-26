@@ -113,12 +113,17 @@ function implicitElasticaLoop(
   }
 }
 
+export type RelaxOptions={
+  planarDisks?:boolean
+  diskLevels?:Float64Array
+}
+
 /** Coupled arc-length implicit biharmonic elastica boundary fairing + uniform Tutte harmonic interior relaxation.
  * Eliminates macroscopic port elbows, S-hooks, and uneven spacing bias without shrinking knot loops,
  * while smooth C2 repulsion and diffused backtracking preserve ambient isotopy and surface quality. */
-export function relax(net:Net,cycles:number,push:number,radius:number):number{
+export function relax(net:Net,cycles:number,push:number,radius:number,opts?:RelaxOptions):number{
  const t0=performance.now()
- const {positions:p,faces:f,loops}=net,n=p.length/3
+ const {positions:p,faces:f,loops,owner}=net,n=p.length/3
  if(!n||!f.length||cycles<=0)return 0
  const initial=p.slice(), prevP=p.slice(), stepVec=new Float32Array(p.length), delta=new Float32Array(p.length)
  const prev=new Int32Array(n).fill(-1), next=new Int32Array(n).fill(-1)
@@ -138,6 +143,49 @@ export function relax(net:Net,cycles:number,push:number,radius:number):number{
  for(const loop of loops){
    bVerts.set(loop,bPtr)
    bPtr+=loop.length
+ }
+
+ const planarDisks=Boolean(opts?.planarDisks&&owner&&owner.length*3===f.length)
+ const diskLevels=opts?.diskLevels
+ const diskPinZ=new Uint8Array(n)
+ const nearPortAtten=new Float32Array(n).fill(1)
+ const vertDisk=new Int32Array(n).fill(-1)
+ if(planarDisks){
+   const hasBandFace=new Uint8Array(n)
+   const fCount=f.length/3
+   for(let fi=0;fi<fCount;fi++){
+     const tag=owner[fi], o=fi*3
+     for(let j=0;j<3;j++){
+       const v=f[o+j]
+       if(tag>=0)hasBandFace[v]=1
+       else if(vertDisk[v]===-1)vertDisk[v]=-tag-1
+     }
+   }
+   const portDist=new Int8Array(n).fill(-1)
+   for(let bi=0;bi<bCount;bi++){
+     const v=bVerts[bi]
+     if(hasBandFace[v])portDist[v]=0
+   }
+   for(let hop=1;hop<=2;hop++){
+     const prevDist=portDist.slice()
+     for(let bi=0;bi<bCount;bi++){
+       const v=bVerts[bi]
+       if(portDist[v]!==-1)continue
+       if(prevDist[prev[v]]===hop-1||prevDist[next[v]]===hop-1)portDist[v]=hop
+     }
+   }
+   for(let i=0;i<n;i++){
+     if(hasBandFace[i]||vertDisk[i]<0)continue
+     if(prev[i]===-1){
+       diskPinZ[i]=1
+     }else if(portDist[i]===-1){
+       diskPinZ[i]=1
+     }else if(portDist[i]===1){
+       nearPortAtten[i]=0.55
+     }else if(portDist[i]===2){
+       nearPortAtten[i]=0.25
+     }
+   }
  }
 
  // Pre-extract unique undirected interior edges and interior triangle adjacency (u, v, oppA, oppB).
@@ -321,6 +369,10 @@ export function relax(net:Net,cycles:number,push:number,radius:number):number{
      const isBound=prev[i]!==-1
      const stepScale=isBound?1:(.58/sw)
      let sx=delta[b]*stepScale, sy=delta[b+1]*stepScale, sz=delta[b+2]*stepScale
+     if(planarDisks){
+       if(diskPinZ[i])sz=0
+       else if(nearPortAtten[i]<1)sz*=nearPortAtten[i]
+     }
      const sLen=Math.sqrt(sx*sx+sy*sy+sz*sz)
      const sLim=stepLimits[i]
      if(sLen>1e-12){
@@ -337,7 +389,12 @@ export function relax(net:Net,cycles:number,push:number,radius:number):number{
        const sc=softLen/len
        dx*=sc; dy*=sc; dz*=sc
      }
-     const nx=initial[b]+dx, ny=initial[b+1]+dy, nz=initial[b+2]+dz
+     const nx=initial[b]+dx, ny=initial[b+1]+dy
+     let nz=initial[b+2]+dz
+     if(planarDisks&&diskPinZ[i]){
+       const dIdx=vertDisk[i]
+       nz=diskLevels&&dIdx>=0&&dIdx<diskLevels.length?diskLevels[dIdx]:initial[b+2]
+     }
      stepVec[b]=nx-prevP[b]; stepVec[b+1]=ny-prevP[b+1]; stepVec[b+2]=nz-prevP[b+2]
      p[b]=nx; p[b+1]=ny; p[b+2]=nz
    }
@@ -453,7 +510,8 @@ export function relax(net:Net,cycles:number,push:number,radius:number):number{
        const sw=sumW[i]
        if(!(sw>0))continue
        const b=i*3, sc=.48/sw
-       p[b]+=delta[b]*sc; p[b+1]+=delta[b+1]*sc; p[b+2]+=delta[b+2]*sc
+       p[b]+=delta[b]*sc; p[b+1]+=delta[b+1]*sc
+       if(!(planarDisks&&diskPinZ[i]))p[b+2]+=delta[b+2]*sc
      }
      // Guard interior settle pass against any flip or collapse relative to post-boundary normals
      let badSettle=false

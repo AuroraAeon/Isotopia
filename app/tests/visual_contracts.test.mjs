@@ -144,7 +144,8 @@ test('relax() and conformal buffers() preserve embedding without adjacent self-i
     ['AbAb Fan q=2 s=3', 'AbAb', { ...defaults, layout: 'Fan', resolution: 2, smooth: 3, repulsion: 1, ...taperedKnobs }],
     ['AAA Classic q=1 s=3', 'AAA', { ...defaults, layout: 'Classic', resolution: 1, smooth: 3, repulsion: 1, ...taperedKnobs }],
     ['9_35 Classic q=1 s=0', 'AABaBBCbbDcBDC', { ...defaults, layout: 'Classic', resolution: 1, smooth: 0, repulsion: 0, ...taperedKnobs }],
-    ['9_35 Tapered q=1 s=8 rep=0', 'AABaBBCbbDcBDC', { ...defaults, layout: 'Tapered', resolution: 1, smooth: 8, repulsion: 0 }],
+    ['9_35 Disk-band q=1 s=8 rep=0', 'AABaBBCbbDcBDC', { ...defaults, layout: 'Disk-band', resolution: 1, smooth: 8, repulsion: 0 }],
+    ['9_35 legacy Tapered q=1 s=8 rep=0', 'AABaBBCbbDcBDC', { ...defaults, layout: 'Tapered', resolution: 1, smooth: 8, repulsion: 0 }],
     ['9_35 Petals q=1 s=8 rep=0', 'AABaBBCbbDcBDC', { ...defaults, layout: 'Petals', resolution: 1, smooth: 8, repulsion: 0, ...taperedKnobs }],
     ['AAA Ribbon q=1 s=8 rep=3', 'AAA', { ...defaults, layout: 'Ribbon', resolution: 1, smooth: 8, repulsion: 3, ...taperedKnobs }],
   ]

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parse } from '../src/math/braid.ts'
+import { parse, surface } from '../src/math/braid.ts'
 import { reduceBands } from '../src/math/reduce.ts'
-import { surface } from '../src/math/braid.ts'
+import { computeBraidEditDiff, computeDiffVertexWeights } from '../src/math/braidDiff.ts'
 import { build, defaults } from '../src/mesh/model.ts'
 import { buffers } from '../src/mesh/buffers.ts'
 import { initialLook } from '../src/view/style.ts'
@@ -22,6 +22,7 @@ import {
   isLightGround,
   legibleColor,
   permuteParticleField,
+  sampleDiffKnotField,
   sampleKnotField,
   sanitizeTransitionSpeed,
   sanitizeTransitionTiming,
@@ -727,4 +728,56 @@ test('evalParticleVisibility: exact endpoints, spatial delay ordering, and monot
       prev = v
     }
   }
+})
+
+test('sampleDiffKnotField: concentrates particles on active triangles and falls back to sampleKnotField when inactive', () => {
+  const seeds = createParticleSeeds(PARTICLE_BUDGET_GPU)
+  const surfPrev = parse('AAAA')
+  const surfNext = parse('aAAA')
+  const gPrev = buffers(build(surfPrev, defaults))
+  const gNext = buffers(build(surfNext, defaults))
+
+  const diff = computeBraidEditDiff(gPrev.surfaceInfo, gNext.surfaceInfo, false)
+  assert.equal(diff.mode, 'local-diff')
+  const weights = computeDiffVertexWeights(gNext, diff.changedBands, diff.totalBands)
+
+  const diffField = sampleDiffKnotField(gNext, initialLook, 1200, seeds, weights.surfaceWeights)
+  assert.equal(diffField.count, 1200)
+  assertAllFinite(diffField.pos, 'sampleDiffKnotField pos')
+  assertAllFinite(diffField.col, 'sampleDiffKnotField col')
+  assertAllFinite(diffField.delay, 'sampleDiffKnotField delay')
+
+  // Every sampled particle must lie close to at least one active vertex (w > 0.05)
+  const activeVerts = []
+  for (let v = 0; v < weights.surfaceWeights.length; v++) {
+    if (weights.surfaceWeights[v] > 0.05) activeVerts.push(v)
+  }
+  assert.ok(activeVerts.length > 0, 'must have active diff vertices')
+
+  let maxMinDist = 0
+  for (let i = 0; i < diffField.count; i++) {
+    const px = diffField.pos[i * 4]
+    const py = diffField.pos[i * 4 + 1]
+    const pz = diffField.pos[i * 4 + 2]
+    let minD = Infinity
+    for (const v of activeVerts) {
+      const v3 = v * 3
+      const d = Math.hypot(
+        px - gNext.positions[v3],
+        py - gNext.positions[v3 + 1],
+        pz - gNext.positions[v3 + 2],
+      )
+      if (d < minD) minD = d
+    }
+    if (minD > maxMinDist) maxMinDist = minD
+  }
+  assert.ok(maxMinDist < 0.85, `diff particles should stay localized to active crossing, maxMinDist=${maxMinDist}`)
+
+  // Zero/below-threshold weights fall back cleanly to uniform sampleKnotField
+  const uniform = sampleKnotField(gNext, initialLook, 500, seeds)
+  const zeroFallback = sampleDiffKnotField(gNext, initialLook, 500, seeds, new Float32Array(weights.surfaceWeights.length))
+  const lowWeight = new Float32Array(weights.surfaceWeights.length).fill(0.04)
+  const lowFallback = sampleDiffKnotField(gNext, initialLook, 500, seeds, lowWeight)
+  assert.deepEqual(zeroFallback, uniform)
+  assert.deepEqual(lowFallback, uniform)
 })

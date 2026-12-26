@@ -8,6 +8,7 @@ include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 // Wry maps this protocol to HTTPS in the browser and reverses the mapping
 // for the handler below. Nothing is bound to a network port.
 pub const HOME: &str = "isotopia://localhost/";
+pub const SPLASH: &str = "isotopia://localhost/__splash.html";
 
 pub fn internal(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or_default();
@@ -15,6 +16,11 @@ pub fn internal(url: &str) -> bool {
         path,
         "https://isotopia.localhost/" | "https://isotopia.localhost/index.html"
     )
+}
+
+pub fn is_splash_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    path == "https://isotopia.localhost/__splash.html"
 }
 
 pub fn download_allowed(url: &str, path: &Path) -> bool {
@@ -77,10 +83,14 @@ pub fn serve(req: Request<Vec<u8>>) -> Response<Body> {
         "/" => "index.html",
         other => other.strip_prefix('/').unwrap_or_default(),
     };
-    let Ok(index) = ASSETS.binary_search_by_key(&path, |r| r.0) else {
-        return empty(StatusCode::NOT_FOUND);
+    let data = if path == "__splash.html" {
+        include_bytes!("splash.html").as_slice()
+    } else {
+        let Ok(index) = ASSETS.binary_search_by_key(&path, |r| r.0) else {
+            return empty(StatusCode::NOT_FOUND);
+        };
+        ASSETS[index].1
     };
-    let data = ASSETS[index].1;
     let body = if req.method() == Method::HEAD {
         &[][..]
     } else {
@@ -214,5 +224,30 @@ mod tests {
         for name in ["script.cmd", "image.jpg.exe", "missing", "text.html"] {
             assert!(!download_allowed(blob, Path::new(name)));
         }
+    }
+
+    #[test]
+    fn splash_asset_and_url_policy() {
+        let res = get(SPLASH);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        let html = std::str::from_utf8(res.body()).unwrap();
+        assert!(html.contains("Isotopia"));
+        assert!(html.contains("v0.4.2"));
+        assert!(is_splash_url("https://isotopia.localhost/__splash.html"));
+        assert!(is_splash_url("https://isotopia.localhost/__splash.html?t=1#ready"));
+        assert!(!is_splash_url("https://isotopia.localhost/"));
+        assert!(!is_splash_url("https://isotopia.localhost/index.html"));
+        assert!(!is_splash_url("https://evil.example/__splash.html"));
+        assert!(!internal("https://isotopia.localhost/__splash.html"));
+
+        let head = serve(Request::head(SPLASH).body(Vec::new()).unwrap());
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.body().is_empty());
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            res.body().len().to_string()
+        );
     }
 }

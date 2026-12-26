@@ -8,7 +8,7 @@ import { reduceBands } from '../src/math/reduce.ts'
 import { build, defaults } from '../src/mesh/model.ts'
 
 let server
-let Diagram, knots, readProject, torus, example
+let Diagram, Library, Torus, knots, readProject, torus, example, ShapePanel, MathPanel, TitleBar
 
 before(async () => {
   server = await createServer({
@@ -17,8 +17,11 @@ before(async () => {
     appType: 'custom',
     logLevel: 'silent',
   })
-  ;({ Diagram } = await server.ssrLoadModule('/src/ui/Controls.tsx'))
+  ;({ Diagram, Library, Torus } = await server.ssrLoadModule('/src/ui/Controls.tsx'))
   ;({ knots, readProject, torus, example } = await server.ssrLoadModule('/src/ui/data.ts'))
+  ;({ ShapePanel } = await server.ssrLoadModule('/src/ui/Panels.tsx'))
+  ;({ MathPanel } = await server.ssrLoadModule('/src/ui/MathPanel.tsx'))
+  ;({ TitleBar } = await server.ssrLoadModule('/src/ui/TitleBar.tsx'))
 })
 
 after(async () => {
@@ -325,6 +328,95 @@ test('readProject rejects malformed, oversized, out-of-range, and prototype-poll
   const loadedProtoOptional = readProject(protoOptional)
   assert.equal(loadedProtoOptional.look.transitions, true)
   assert.equal(loadedProtoOptional.look.dissolveSpeed, 1)
+
+  // Legacy 'Tapered' layout migrates cleanly to 'Disk-band'
+  const legacyTapered = { ...example, shape: { ...example.shape, layout: 'Tapered' } }
+  const migrated = readProject(JSON.stringify(legacyTapered))
+  assert.equal(migrated.shape.layout, 'Disk-band')
+})
+
+test('ShapePanel removes layout-tag subtitles and renders Disk-Band / 双圆盘 + 辫', () => {
+  const htmlEn = renderToStaticMarkup(
+    React.createElement(ShapePanel, { t: en => en, s: defaults, set: () => {} }),
+  )
+  assert.equal(htmlEn.includes('layout-tag'), false, 'ShapePanel must have zero .layout-tag subtitles')
+  assert.ok(htmlEn.includes('Disk-Band'), 'English ShapePanel renders Disk-Band')
+  assert.equal(htmlEn.includes('Tapered'), false, 'ShapePanel must not render legacy Tapered label')
+
+  const htmlZh = renderToStaticMarkup(
+    React.createElement(ShapePanel, { t: (_en, zh) => zh, s: { ...defaults, layout: 'Disk-band' }, set: () => {} }),
+  )
+  assert.equal(htmlZh.includes('layout-tag'), false)
+  assert.ok(htmlZh.includes('双圆盘 + 辫'), 'Chinese ShapePanel renders 双圆盘 + 辫')
+})
+
+test('MathPanel, Library, and Torus render KaTeX without fallback or plain-text math', () => {
+  const b = parse('AAA')
+  const g = build(b, defaults)
+  const alt = reduceBands(b.generators, b.n, 1)
+  const inv = {
+    alexander: 't − 1 + t⁻¹',
+    determinant: '3',
+    span: 2,
+    coefficients: ['1', '-1', '1'],
+    jones: 't + t³ − t⁴',
+    jonesDegree: 4,
+    projectionLowerBound: 3,
+    computeMs: 0.42,
+  }
+  const mathHtml = renderToStaticMarkup(
+    React.createElement(MathPanel, {
+      b,
+      built: { g, alt },
+      inv,
+      t: en => en,
+      change: () => {},
+      reduced: true,
+      retry: () => {},
+      fileName: 'trefoil',
+    }),
+  )
+  assert.ok(mathHtml.includes('class="katex"'), 'MathPanel must render KaTeX HTML')
+  assert.equal(mathHtml.includes('data-math-fallback="true"'), false, 'MathPanel must have zero math fallbacks')
+  assert.equal(mathHtml.includes('2g(Σ) ='), false, 'MathPanel must not render plain-text Euler formula')
+  assert.equal(mathHtml.includes('Δ(t) ='), false, 'MathPanel must not render plain-text Alexander label')
+
+  const torusHtml = renderToStaticMarkup(
+    React.createElement(Torus, { t: en => en, load: () => {} }),
+  )
+  assert.ok(torusHtml.includes('class="katex"'), 'Torus must render p and q with KaTeX')
+  assert.equal(torusHtml.includes('data-math-fallback="true"'), false)
+
+  const libHtml = renderToStaticMarkup(
+    React.createElement(Library, { t: en => en, active: 'AAA', load: () => {} }),
+  )
+  assert.ok(libHtml.includes('class="katex"'), 'Library must render g(K) and g(Σ) with KaTeX')
+  assert.equal(libHtml.includes('data-math-fallback="true"'), false)
+
+  const tbHtml = renderToStaticMarkup(
+    React.createElement(TitleBar, {
+      t: en => en,
+      cn: false,
+      isDesktop: false,
+      windowState: { maximized: false, fullscreen: false },
+      sidebarOpen: true,
+      onToggleSidebar: () => {},
+      canUndo: false,
+      canRedo: false,
+      onUndo: () => {},
+      onRedo: () => {},
+      storage: true,
+      themeMode: 'dark',
+      resolvedTheme: 'dark',
+      onCycleTheme: () => {},
+      onToggleLang: () => {},
+      onOpenHelp: () => {},
+      onOpenProject: () => {},
+      canExport: true,
+      onOpenExport: () => {},
+    }),
+  )
+  assert.ok(tbHtml.includes('data-theme-mode="dark"'), 'TitleBar renders theme toggle with data-theme-mode')
 })
 
 test('torus() bounds and parse() extreme/invalid inputs including exact character offsets', () => {

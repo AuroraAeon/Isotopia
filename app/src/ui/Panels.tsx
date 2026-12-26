@@ -6,15 +6,15 @@ import { computeTransitionSchedule, transitionProfileFor } from '../view/particl
 import { Group, Icon, Slider, SpeedSlider, Toggle, type T } from './Controls.tsx'
 import type { Geometry } from '../mesh/buffers.ts'
 
-const layoutMeta: Record<typeof layouts[number], { zh: string; tagEn: string; tagZh: string }> = {
-  Classic: { zh: '层叠盘', tagEn: 'Stacked', tagZh: '平行叠置' },
-  Tapered: { zh: '渐缩盘', tagEn: 'Graded', tagZh: '梯度收窄' },
-  Domes: { zh: '圆顶', tagEn: 'Convex', tagZh: '穹顶隆起' },
-  'Circular braid': { zh: '环形辫', tagEn: 'Annular', tagZh: '环状编织' },
-  Fan: { zh: '扇形', tagEn: 'Radial', tagZh: '扇面展开' },
-  Petals: { zh: '花瓣', tagEn: 'Petal', tagZh: '花瓣簇' },
-  Ribbon: { zh: '带状', tagEn: 'Shear', tagZh: '斜剪带' },
-  Drum: { zh: '鼓形', tagEn: 'Helical', tagZh: '螺旋鼓' },
+const layoutMeta: Record<typeof layouts[number], { en: string; zh: string }> = {
+  Classic: { en: 'Classic', zh: '层叠盘' },
+  'Disk-band': { en: 'Disk-Band', zh: '双圆盘 + 辫' },
+  Domes: { en: 'Domes', zh: '圆顶' },
+  'Circular braid': { en: 'Circular braid', zh: '环形辫' },
+  Fan: { en: 'Fan', zh: '扇形' },
+  Petals: { en: 'Petals', zh: '花瓣' },
+  Ribbon: { en: 'Ribbon', zh: '带状' },
+  Drum: { en: 'Drum', zh: '鼓形' },
 }
 
 export function ShapePanel({ t, s, set, g }: { t: T; s: Shape; set: (p: Partial<Shape>) => void; g?: Geometry }) {
@@ -29,8 +29,7 @@ export function ShapePanel({ t, s, set, g }: { t: T; s: Shape; set: (p: Partial<
             const active = s.layout === layout
             return (
               <button type="button" key={layout} aria-pressed={active} onClick={() => set({ layout })}>
-                <span className="layout-name">{t(layout, meta.zh)}</span>
-                <span className="layout-tag">{t(meta.tagEn, meta.tagZh)}</span>
+                <span className="layout-name">{t(meta.en, meta.zh)}</span>
               </button>
             )
           })}

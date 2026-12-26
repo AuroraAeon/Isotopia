@@ -1,7 +1,10 @@
 import {BufferGeometry,BufferAttribute,CatmullRomCurve3,Color,DoubleSide,Mesh,MeshBasicMaterial,OrthographicCamera,PerspectiveCamera,Quaternion,Scene,Vector2,Vector3,WebGLRenderer,Matrix4} from 'three'
+import {computeBraidEditDiff,computeDiffVertexWeights,type BraidEditDiff} from '../math/braidDiff.ts'
 import type {Geometry} from '../mesh/buffers.ts'
+import type {SurfaceInfo} from '../mesh/model.ts'
+import {extractMorphPose,sampleMorphFrame,type LayoutMorphData,type MorphPose} from '../mesh/morph.ts'
 import {initialLook,still,tint,type Look,type RenderMetrics,type Ride,type ViewAction} from './style.ts'
-import {apply,material,recreate} from './material.ts'
+import {apply,material,recreate,wireMaterial} from './material.ts'
 import {software,softwareParticles} from './software.ts'
 import {
   PARTICLE_BUDGET_CPU,
@@ -9,11 +12,13 @@ import {
   captureFlightSnapshot,
   createParticleSeeds,
   permuteParticleField,
+  sampleDiffKnotField,
   sampleKnotField,
   selectStratifiedIndices,
   transitionProfileFor,
   type FlightParams,
   type ParticleField,
+  type TransitionMode,
   type TransitionPhase,
   type TransitionProfile,
   type TransitionReason,
@@ -21,10 +26,22 @@ import {
 } from './particles.ts'
 import {ParticlePass} from './particlePass.ts'
 
+export type AxisKey = 'posX' | 'negX' | 'posY' | 'negY' | 'posZ' | 'negZ'
+export type CameraQuaternion = [number, number, number, number]
+const ROT_INTERP_SECONDS = 0.28
+const LAYOUT_MORPH_SECONDS = 0.78
+
 export type TransitionStatus = {
   phase: TransitionPhase
   reason: TransitionReason
+  mode: TransitionMode
   seq: number
+}
+
+export type SetModelDiffMeta = {
+  prevSurface?: SurfaceInfo
+  nextSurface?: SurfaceInfo
+  diff?: BraidEditDiff
 }
 
 interface TimerQueryExt{
@@ -41,6 +58,15 @@ function geometry(vertices:Float32Array, normals:Float32Array, indices:Uint32Arr
 }
 const clamp=(v:number,min:number,max:number)=>Math.min(max,Math.max(min,v))
 const home=()=>new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(new Vector3(4,-7,3.6),new Vector3(),new Vector3(0,0,1)))
+function axisTargetQuaternion(axis:AxisKey){
+  const eye=axis==='posX'?new Vector3(1,0,0):axis==='negX'?new Vector3(-1,0,0):axis==='posY'?new Vector3(0,1,0):axis==='negY'?new Vector3(0,-1,0):axis==='posZ'?new Vector3(0,0,1):new Vector3(0,0,-1)
+  const up=(axis==='posZ'||axis==='negZ')?new Vector3(0,1,0):new Vector3(0,0,1)
+  return new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(eye,new Vector3(),up))
+}
+export function getAxisTargetQuaternion(axis:AxisKey):CameraQuaternion{
+  const q=axisTargetQuaternion(axis)
+  return [q.x,q.y,q.z,q.w]
+}
 const v2=(e:PointerEvent)=>new Vector2(e.clientX,e.clientY)
 function lookFieldKey(look:Look){
   return`${look.front}|${look.back}|${look.edge}|${look.ground}|${Number(look.surface)}|${Number(look.boundary)}|${Number(look.wire)}|${Number(look.twoSided)}|${Number(look.colors)}`
@@ -70,6 +96,68 @@ function modelBounds(model:Geometry){
   }
   return{mid,radius:br+model.radius*1.4}
 }
+function lerpFloat32(a:Float32Array,b:Float32Array,t:number,out:Float32Array){
+  const n=Math.min(a.length,b.length,out.length)
+  for(let i=0;i<n;i++)out[i]=a[i]+(b[i]-a[i])*t
+}
+function ensureFloat32Buf(existing:Float32Array|undefined,len:number){
+  return existing&&existing.length===len?existing:new Float32Array(len)
+}
+function buildMorphFinalGeometry(morph:LayoutMorphData):Geometry{
+  if(morph.finalRefined){
+    return{
+      ...morph.finalRefined,
+      surfaceInfo:morph.surfaceInfo??morph.finalRefined.surfaceInfo,
+    }
+  }
+  const base=morph.base
+  const lastKf=morph.keyframes[morph.keyframes.length-1]
+  const pos=lastKf.positions
+  let minX=Infinity,minY=Infinity,minZ=Infinity
+  let maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity
+  for(let i=0;i<pos.length;i+=3){
+    const x=pos[i],y=pos[i+1],z=pos[i+2]
+    if(x<minX)minX=x; if(x>maxX)maxX=x
+    if(y<minY)minY=y; if(y>maxY)maxY=y
+    if(z<minZ)minZ=z; if(z>maxZ)maxZ=z
+  }
+  if(!Number.isFinite(minX)){minX=minY=minZ=0;maxX=maxY=maxZ=0}
+  return{
+    ...base,
+    positions:lastKf.positions,
+    normals:lastKf.normals,
+    ao:morph.toAo,
+    field:morph.toField,
+    min:[minX,minY,minZ],
+    max:[maxX,maxY,maxZ],
+    boundingRadius:lastKf.boundingRadius,
+    surfaceInfo:morph.surfaceInfo??base.surfaceInfo,
+    tube:{
+      ...base.tube,
+      vertices:lastKf.tubeVertices,
+      normals:lastKf.tubeNormals,
+      ao:morph.toTubeAo,
+      field:morph.toTubeField,
+    },
+  }
+}
+function setDiffWeightAttribute(geo:BufferGeometry,vertCount:number,weights?:Float32Array){
+  const existing=geo.getAttribute('aDiffWeight') as BufferAttribute|undefined
+  const useWeights=Boolean(weights&&weights.length>=vertCount)
+  if(existing&&existing.array.length===vertCount&&existing.itemSize===1){
+    const arr=existing.array as Float32Array
+    if(useWeights)arr.set(weights!.subarray(0,vertCount))
+    else arr.fill(1)
+    existing.needsUpdate=true
+    return
+  }
+  const buf=new Float32Array(vertCount)
+  if(useWeights)buf.set(weights!.subarray(0,vertCount))
+  else buf.fill(1)
+  const attr=new BufferAttribute(buf,1)
+  attr.needsUpdate=true
+  geo.setAttribute('aDiffWeight',attr)
+}
 export class Viewer {
   private host:HTMLElement
   private canvas=document.createElement('canvas')
@@ -82,7 +170,7 @@ export class Viewer {
   private scene=new Scene()
   private skin=new Mesh(new BufferGeometry(),material())
   private link=new Mesh(new BufferGeometry(),material(true))
-  private wire=new Mesh(this.skin.geometry,new MeshBasicMaterial({wireframe:true,transparent:true,opacity:.33,color:0x112538,depthWrite:false,side:DoubleSide}))
+  private wire=new Mesh(this.skin.geometry,wireMaterial())
   private highlight=new Mesh(new BufferGeometry(),new MeshBasicMaterial({color:0xffc55d,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2,side:DoubleSide}))
   private ortho=new OrthographicCamera()
   private lens=new PerspectiveCamera()
@@ -100,6 +188,14 @@ export class Viewer {
   private toPan=new Vector2()
   private fromZoom=1
   private toZoom=1
+  private rotInterp=false
+  private fromRot=new Quaternion()
+  private toRot=new Quaternion()
+  private rotInterpT=0
+  private rotFromPan=new Vector2()
+  private rotFromZoom=1
+  private cameraListeners=new Set<(q:CameraQuaternion)=>void>()
+  private lastEmittedQuat:CameraQuaternion=[0,0,0,1]
   private look=initialLook
   private ride=still
   private angle=0
@@ -136,12 +232,28 @@ export class Viewer {
   private lastTriangles=0
   private phase:TransitionPhase='idle'
   private reason:TransitionReason='none'
+  private transitionMode:TransitionMode='global'
   private activeProfile:TransitionProfile=transitionProfileFor('none')
   private dissolveProgress=0
   private flightTime=0
   private settleProgress=0
   private seq=0
   private pendingSeq=false
+  private diffPrevWeights?:Float32Array
+  private diffPrevTubeWeights?:Float32Array
+  private diffNextWeights?:Float32Array
+  private diffNextTubeWeights?:Float32Array
+  private activeMorph:LayoutMorphData|null=null
+  private morphElapsed=0
+  private morphSampledT=0
+  private morphPosBuf?:Float32Array
+  private morphNormBuf?:Float32Array
+  private morphAoBuf?:Float32Array
+  private morphFieldBuf?:Float32Array
+  private morphTubePosBuf?:Float32Array
+  private morphTubeNormBuf?:Float32Array
+  private morphTubeAoBuf?:Float32Array
+  private morphTubeFieldBuf?:Float32Array
   private cachedField:{model:Geometry;key:string;field:ParticleField}|null=null
   private seeds:Float32Array=createParticleSeeds(PARTICLE_BUDGET_GPU)
   private fromField?:ParticleField
@@ -153,6 +265,7 @@ export class Viewer {
   private error:(msg:string)=>void
   constructor(host:HTMLElement,report:(os:string,zoom:number,metrics?:RenderMetrics)=>void,error:(msg:string)=>void){
     this.host=host;this.report=report;this.error=error
+    this.lastEmittedQuat=[this.rotation.x,this.rotation.y,this.rotation.z,this.rotation.w]
     const signal=this.abort.signal
     this.cpu=!this.createRenderer()
     host.replaceChildren(this.cpu?this.soft:this.canvas)
@@ -176,7 +289,7 @@ export class Viewer {
     document.addEventListener('visibilitychange',this.visibility,{signal})
     host.addEventListener('pointerdown',e=>{
       if(this.ride.on||this.touched.size>=2)return
-      this.fitInterp=false
+      this.fitInterp=false;this.cancelRotInterp()
       e.preventDefault();host.focus({preventScroll:true});host.setPointerCapture(e.pointerId)
       this.touched.set(e.pointerId,v2(e));host.dataset.drag='true'
     },{signal})
@@ -185,7 +298,7 @@ export class Viewer {
     for(const which of ['pointerup','lostpointercapture','pointercancel'] as const)host.addEventListener(which,end,{signal})
     host.addEventListener('wheel',e=>{
       if(e.ctrlKey&&e.deltaMode!==0||this.ride.on)return
-      this.fitInterp=false
+      this.fitInterp=false;this.cancelRotInterp()
       e.preventDefault();const d=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?400:1)
       this.scale(Math.exp(clamp(-d*.0016,-.7,.7)));this.fast()
     },{signal,passive:false})
@@ -248,10 +361,17 @@ export class Viewer {
   private syncDataset(){
     this.host.dataset.transitionState=this.phase
     this.host.dataset.transitionReason=this.reason
+    this.host.dataset.transitionMode=this.transitionMode
     this.host.dataset.transitionSeq=String(this.seq)
   }
   getTransitionState():TransitionStatus{
-    return{phase:this.phase,reason:this.reason,seq:this.seq}
+    return{phase:this.phase,reason:this.reason,mode:this.transitionMode,seq:this.seq}
+  }
+  getCurrentMorphPose():MorphPose|undefined{
+    if(this.phase==='morphing'&&this.reason==='layout-morph'&&this.activeMorph){
+      return extractMorphPose(this.activeMorph,this.morphSampledT)
+    }
+    return undefined
   }
   private createRenderer(){
     try{
@@ -267,19 +387,39 @@ export class Viewer {
     this.gpu=undefined;this.pass?.dispose();this.pass=null;this.timerExt=null;this.gpuQuery=null;this.gpuQueryPending=false;this.lastGpuMs=null
     return false
   }
-  private bindModelGeometry(model:Geometry){
+  private applyDiffWeights(surfaceWeights?:Float32Array,tubeWeights?:Float32Array){
+    if(!this.model)return
+    setDiffWeightAttribute(this.skin.geometry,Math.floor(this.model.positions.length/3),surfaceWeights)
+    setDiffWeightAttribute(this.link.geometry,Math.floor(this.model.tube.vertices.length/3),tubeWeights)
+  }
+  private setShaderDiffFade(fade:number){
+    const clamped=clamp(Number.isFinite(fade)?fade:1,0,1)
+    this.skin.material.uniforms.uDiffFade.value=clamped
+    this.link.material.uniforms.uDiffFade.value=clamped
+    const wireMat=this.wire.material as MeshBasicMaterial
+    if(wireMat.userData?.uDiffFade)wireMat.userData.uDiffFade.value=clamped
+    const diffActive=this.transitionMode==='local-diff'&&clamped<.999
+    this.skin.material.transparent=this.skin.material.uniforms.alpha.value<1||diffActive
+    this.skin.material.depthWrite=diffActive?true:!this.skin.material.transparent
+    this.link.material.transparent=this.link.material.uniforms.alpha.value<1||diffActive
+    this.link.material.depthWrite=diffActive?true:!this.link.material.transparent
+    wireMat.transparent=true
+  }
+  private bindModelGeometry(model:Geometry,surfaceWeights?:Float32Array,tubeWeights?:Float32Array){
     const {positions,faces,normals,ao,field,tube}=model
     this.skin.geometry.dispose();this.link.geometry.dispose();this.highlight.geometry.dispose()
     this.skin.geometry=geometry(positions,normals,faces);this.wire.geometry=this.skin.geometry
     this.skin.geometry.setAttribute('ao',new BufferAttribute(ao,2))
     this.skin.geometry.setAttribute('field',new BufferAttribute(field,2))
+    setDiffWeightAttribute(this.skin.geometry,Math.floor(positions.length/3),surfaceWeights)
     this.link.geometry=geometry(tube.vertices,tube.normals,tube.faces)
     this.link.geometry.setAttribute('ao',new BufferAttribute(tube.ao,2))
     this.link.geometry.setAttribute('field',new BufferAttribute(tube.field,2))
     this.link.geometry.setAttribute('colorway',new BufferAttribute(new Float32Array(tube.group.length*3),3))
+    setDiffWeightAttribute(this.link.geometry,Math.floor(tube.vertices.length/3),tubeWeights)
     this.highlight.geometry=new BufferGeometry();this.highlight.geometry.setAttribute('position',this.skin.geometry.getAttribute('position'))
     for(const geo of [this.skin.geometry,this.link.geometry]){
-      for(const name of ['position','normal','ao','field','colorway']){
+      for(const name of ['position','normal','ao','field','colorway','aDiffWeight']){
         const attr=geo.getAttribute(name)
         if(attr)attr.needsUpdate=true
       }
@@ -288,9 +428,9 @@ export class Viewer {
     const hPos=this.highlight.geometry.getAttribute('position')
     if(hPos)hPos.needsUpdate=true
   }
-  private bindAndApplyModel(model:Geometry){
+  private bindAndApplyModel(model:Geometry,surfaceWeights?:Float32Array,tubeWeights?:Float32Array){
     this.model=model;this.path=undefined;this.angle=0
-    this.bindModelGeometry(model)
+    this.bindModelGeometry(model,surfaceWeights,tubeWeights)
     const old=this.band;this.band=-2;this.select(old);this.setLook(this.look,true)
   }
   private restoreWebGL(){
@@ -301,11 +441,16 @@ export class Viewer {
     this.skin.material=recreate(this.skin.material,false)
     this.link.material=recreate(this.link.material,true)
     ;(this.wire.material as MeshBasicMaterial).dispose()
-    this.wire.material=new MeshBasicMaterial({wireframe:true,transparent:true,opacity:.33,color:0x112538,depthWrite:false,side:DoubleSide})
+    this.wire.material=wireMaterial()
     ;(this.highlight.material as MeshBasicMaterial).dispose()
     this.highlight.material=new MeshBasicMaterial({color:0xffc55d,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2,side:DoubleSide})
-    if(this.model)this.bindModelGeometry(this.model)
-    if(this.phase!=='idle'&&this.fromField&&this.toField)(this.pass as ParticlePass|null)?.setFields(this.fromField,this.toField)
+    if(this.model){
+      const isDiffDissolve=this.transitionMode==='local-diff'&&Boolean(this.pendingModel)
+      const sw=this.transitionMode==='local-diff'?(isDiffDissolve?this.diffPrevWeights:this.diffNextWeights):undefined
+      const tw=this.transitionMode==='local-diff'?(isDiffDissolve?this.diffPrevTubeWeights:this.diffNextTubeWeights):undefined
+      this.bindModelGeometry(this.model,sw,tw)
+    }
+    if(this.phase!=='idle'&&this.transitionMode!=='layout-morph'&&this.fromField&&this.toField)(this.pass as ParticlePass|null)?.setFields(this.fromField,this.toField)
     this.cpu=false
     this.host.replaceChildren(this.canvas)
     this.width=0;this.height=0;this.lastZoom=-1
@@ -316,6 +461,7 @@ export class Viewer {
   }
   dispose(){
     this.abort.abort();this.resize.disconnect();this.intersection.disconnect();cancelAnimationFrame(this.frame);clearTimeout(this.busyTimer)
+    this.cameraListeners.clear()
     this.pass?.dispose();this.pass=null
     if(this.gpu&&this.gpuQuery){
       try{const gl=this.gpu.getContext() as WebGL2RenderingContext;if(!gl.isContextLost())gl.deleteQuery(this.gpuQuery)}catch{}
@@ -346,31 +492,177 @@ export class Viewer {
   }
   private scale(z:number){if(Number.isFinite(z))this.zoom=clamp(this.zoom*z,.15,16)}
   private rotate(x:number,y:number){
-    const angle=Math.hypot(x,y)
-    if(angle>0)this.rotation.multiply(new Quaternion().setFromAxisAngle(new Vector3(-y,-x,0).normalize(),angle)).normalize()
+    if(!Number.isFinite(x)||!Number.isFinite(y))return
+    const maxAbs=Math.max(Math.abs(x),Math.abs(y))
+    if(maxAbs<=0)return
+    const sx=x/maxAbs,sy=y/maxAbs
+    const unitLen=Math.hypot(sx,sy)
+    if(!Number.isFinite(unitLen)||unitLen<=0)return
+    const angle=Math.min(Math.PI*2,maxAbs*unitLen)
+    if(!Number.isFinite(angle)||angle<=0)return
+    this.rotation.multiply(new Quaternion().setFromAxisAngle(new Vector3(-sy/unitLen,-sx/unitLen,0),angle)).normalize()
+  }
+  private activeQuaternion(){
+    return this.ride.on&&this.path?this.lens.quaternion:this.rotation
+  }
+  getCameraQuaternion():CameraQuaternion{
+    const q=this.activeQuaternion()
+    return[q.x,q.y,q.z,q.w]
+  }
+  onCameraChange(cb:(q:CameraQuaternion)=>void):()=>void{
+    this.cameraListeners.add(cb)
+    return()=>{this.cameraListeners.delete(cb)}
+  }
+  private emitCameraChange(){
+    const q=this.activeQuaternion()
+    const [lx,ly,lz,lw]=this.lastEmittedQuat
+    if(Math.abs(q.x-lx)<=1e-6&&Math.abs(q.y-ly)<=1e-6&&Math.abs(q.z-lz)<=1e-6&&Math.abs(q.w-lw)<=1e-6)return
+    const next:CameraQuaternion=[q.x,q.y,q.z,q.w]
+    this.lastEmittedQuat=next
+    for(const cb of this.cameraListeners){
+      try{cb(next)}catch{}
+    }
+  }
+  private cancelFitInterpToEnd(){
+    if(!this.fitInterp)return
+    this.mid.copy(this.toMid)
+    this.radius=this.toRadius
+    this.fitInterp=false
+  }
+  private cancelRotInterp(){
+    this.rotInterp=false
+    this.rotInterpT=0
+  }
+  private updateRotInterp(dt:number){
+    if(!this.rotInterp)return
+    this.rotInterpT=Math.min(1,this.rotInterpT+dt/ROT_INTERP_SECONDS)
+    const e=this.smootherstep(this.rotInterpT)
+    this.rotation.slerpQuaternions(this.fromRot,this.toRot,e)
+    this.pan.copy(this.rotFromPan).multiplyScalar(1-e)
+    const lz0=Math.log(Math.max(this.rotFromZoom,1e-4))
+    this.zoom=Math.exp(lz0*(1-e))
+    if(this.rotInterpT>=1){
+      this.rotation.copy(this.toRot)
+      this.pan.set(0,0)
+      this.zoom=1
+      this.rotInterp=false
+      this.rotInterpT=0
+    }
+  }
+  alignAxis(axis:AxisKey){
+    this.cancelFitInterpToEnd()
+    this.spin=false
+    if(this.ride.on){
+      this.ride=still
+      this.path=undefined
+      this.angle=0
+    }
+    const target=axisTargetQuaternion(axis)
+    if(this.prefersReducedMotion()){
+      this.cancelRotInterp()
+      this.rotation.copy(target)
+      this.pan.set(0,0)
+      this.zoom=1
+      this.emitCameraChange()
+      this.invalidate()
+      return
+    }
+    if(Math.abs(this.rotation.dot(target))>1-1e-6&&this.pan.lengthSq()<1e-8&&Math.abs(this.zoom-1)<1e-6){
+      this.cancelRotInterp()
+      this.rotation.copy(target)
+      this.pan.set(0,0)
+      this.zoom=1
+      this.emitCameraChange()
+      this.invalidate()
+      return
+    }
+    this.fromRot.copy(this.rotation)
+    this.toRot.copy(target)
+    if(this.fromRot.dot(this.toRot)<0){
+      this.toRot.set(-this.toRot.x,-this.toRot.y,-this.toRot.z,-this.toRot.w)
+    }
+    this.rotFromPan.copy(this.pan)
+    this.rotFromZoom=this.zoom
+    this.rotInterpT=0
+    this.rotInterp=true
+    this.startClockIfIdle()
+    this.invalidate()
+  }
+  orbitBy(dxScreenPx:number,dyScreenPx:number,refSizePx=96){
+    if(!Number.isFinite(dxScreenPx)||!Number.isFinite(dyScreenPx))return
+    const safeRef=Number.isFinite(refSizePx)&&refSizePx>0?refSizePx:96
+    const scale=Math.max(1,safeRef)
+    const rx=clamp((dxScreenPx*4)/scale,-Math.PI*2,Math.PI*2)
+    const ry=clamp((dyScreenPx*4)/scale,-Math.PI*2,Math.PI*2)
+    if(rx===0&&ry===0)return
+    this.cancelFitInterpToEnd()
+    this.cancelRotInterp()
+    this.spin=false
+    if(this.ride.on){
+      this.ride=still
+      this.path=undefined
+      this.angle=0
+    }
+    this.rotate(rx,ry)
+    this.emitCameraChange()
+    this.invalidate()
+  }
+  renderSync(){
+    if(!this.model)return false
+    const w=this.host.clientWidth,h=this.host.clientHeight
+    if(!w||!h)return false
+    const dpr=typeof devicePixelRatio==='number'?devicePixelRatio:1
+    const baseCap=Math.min(this.cpu?1:2,dpr,Math.sqrt((this.cpu?1600000:8200000)/Math.max(1,w*h)))
+    const ratio=this.quick?Math.min(baseCap,this.lastFrameMs>32?.6:this.lastFrameMs>16?.75:.8):baseCap
+    this.lastDpr=ratio
+    try{
+      this.draw(Math.max(1,Math.round(w*ratio)),Math.max(1,Math.round(h*ratio)))
+      this.emitCameraChange()
+      return true
+    }catch(e){
+      if(!this.cpu){
+        this.fallback()
+        try{
+          this.draw(Math.max(1,Math.round(w*Math.min(1,dpr))),Math.max(1,Math.round(h*Math.min(1,dpr))))
+          this.emitCameraChange()
+          return true
+        }catch(e2){
+          this.error(String(e2))
+          return false
+        }
+      }
+      this.error(String(e))
+      return false
+    }
   }
   private move=(e:PointerEvent)=>{
     const start=this.touched.get(e.pointerId)
     if(!start||this.ride.on)return
+    this.cancelRotInterp()
     const end=v2(e),diff=end.clone().sub(start)
     const scale=Math.max(1,Math.min(this.host.clientHeight,this.host.clientWidth))
+    let rotated=false
     if(this.touched.size===2){
       for(const [id,p] of this.touched)if(id!==e.pointerId){const before=p.distanceTo(start);if(before>1)this.scale(p.distanceTo(end)/before)}
       this.pan.addScaledVector(diff,.5/scale)
     }else if(e.buttons&4||e.shiftKey)this.pan.addScaledVector(diff,1/scale)
     else if(e.buttons&2)this.scale(Math.exp(-diff.y*.008))
-    else this.rotate(diff.x*4/scale,diff.y*4/scale)
+    else{this.rotate(diff.x*4/scale,diff.y*4/scale);rotated=true}
+    if(rotated)this.emitCameraChange()
     this.touched.set(e.pointerId,end);this.fast()
   }
   action(cmd:ViewAction){
-    this.fitInterp=false
-    if(cmd==='fit'||cmd==='reset'){this.pan.set(0,0);this.zoom=1;if(cmd==='reset')this.rotation.copy(home())}
+    if(cmd==='front'){this.alignAxis('negY');return}
+    if(cmd==='right'){this.alignAxis('posX');return}
+    if(cmd==='top'){this.alignAxis('posZ');return}
+    if(cmd==='posX'||cmd==='negX'||cmd==='posY'||cmd==='negY'||cmd==='posZ'||cmd==='negZ'){this.alignAxis(cmd);return}
+    this.cancelFitInterpToEnd()
+    this.cancelRotInterp()
+    if(cmd==='fit'||cmd==='reset'){this.pan.set(0,0);this.zoom=1;if(cmd==='reset'){this.rotation.copy(home());this.emitCameraChange()}}
     else if(cmd==='in'||cmd==='out')this.scale(cmd==='in'?1.2:1/1.2)
-    else if(cmd==='left'||cmd==='turn'||cmd==='up'||cmd==='down')this.rotate(cmd==='left'?-.18:cmd==='turn'?.18:0,cmd==='up'?-.18:cmd==='down'?.18:0)
-    else {
-      const eye=cmd==='top'?new Vector3(0,0,1):cmd==='front'?new Vector3(0,-1,0):new Vector3(1,0,0)
-      this.rotation.setFromRotationMatrix(new Matrix4().lookAt(eye,new Vector3(),cmd==='top'?new Vector3(0,1,0):new Vector3(0,0,1)))
-      this.zoom=1;this.pan.set(0,0)
+    else if(cmd==='left'||cmd==='turn'||cmd==='up'||cmd==='down'){
+      this.rotate(cmd==='left'?-.18:cmd==='turn'?.18:0,cmd==='up'?-.18:cmd==='down'?.18:0)
+      this.emitCameraChange()
     }
     this.invalidate()
   }
@@ -397,8 +689,14 @@ export class Viewer {
     return{t:this.flightTime,flightSeconds:p.flightSeconds,staggerSeconds:p.staggerSeconds,swirl:p.swirl,invScale,dissolveScatter:0,dissolve:1,settle:this.settleProgress}
   }
   beginTransition(reason:TransitionReason){
-    if(reason==='none'||!this.model||!this.transitionsAllowed())return
+    if(reason==='none'||reason==='layout-morph'||!this.model||!this.transitionsAllowed())return
+    if(this.activeMorph)this.cancelTransition()
     if(this.phase==='idle'){
+      this.transitionMode='global'
+      this.diffPrevWeights=undefined
+      this.diffPrevTubeWeights=undefined
+      this.diffNextWeights=undefined
+      this.diffNextTubeWeights=undefined
       this.fromField=this.sampleOrCachedField(this.model)
       this.toField=cloneField(this.fromField)
       this.dissolveProgress=0
@@ -436,6 +734,14 @@ export class Viewer {
   }
   previewTransition(){
     if(!this.model||!this.transitionsAllowed())return
+    if(this.activeMorph)this.cancelTransition()
+    this.transitionMode='global'
+    this.diffPrevWeights=undefined
+    this.diffPrevTubeWeights=undefined
+    this.diffNextWeights=undefined
+    this.diffNextTubeWeights=undefined
+    this.applyDiffWeights()
+    this.setShaderDiffFade(1)
     const targetModel=this.pendingModel??this.model
     const nextTo=this.sampleOrCachedField(targetModel)
     if(this.phase==='idle'||!this.fromField||!this.toField){
@@ -465,8 +771,25 @@ export class Viewer {
     this.invalidate()
   }
   cancelTransition(){
-    if(this.phase==='idle')return
-    if(this.pendingModel){
+    if(this.phase==='idle'&&!this.activeMorph&&this.transitionMode==='global')return
+    if(this.activeMorph){
+      const finalGeom=buildMorphFinalGeometry(this.activeMorph)
+      this.activeMorph=null
+      this.morphElapsed=0
+      this.morphSampledT=0
+      this.bindAndApplyModel(finalGeom)
+      const {mid,radius}=modelBounds(finalGeom)
+      if(this.fitInterp){
+        this.mid.copy(this.toMid)
+        this.radius=this.toRadius
+        this.pan.copy(this.toPan)
+        this.zoom=this.toZoom
+        this.fitInterp=false
+      }else{
+        this.mid.copy(mid)
+        this.radius=radius
+      }
+    }else if(this.pendingModel){
       if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
       this.pendingModel=undefined
     }
@@ -477,6 +800,13 @@ export class Viewer {
       this.zoom=this.toZoom
       this.fitInterp=false
     }
+    this.diffPrevWeights=undefined
+    this.diffPrevTubeWeights=undefined
+    this.diffNextWeights=undefined
+    this.diffNextTubeWeights=undefined
+    this.transitionMode='global'
+    this.applyDiffWeights()
+    this.setShaderDiffFade(1)
     this.phase='idle'
     this.reason='none'
     this.activeProfile=transitionProfileFor('none')
@@ -487,7 +817,110 @@ export class Viewer {
     this.syncDataset()
     this.invalidate()
   }
-  setModel(model:Geometry,fit:boolean,reason:TransitionReason='none'){
+  setMorph(morph:LayoutMorphData,fit:boolean){
+    if(!morph||!morph.keyframes||morph.keyframes.length===0)return
+    const hadPrevModel=Boolean(this.model)
+    this.pendingModel=undefined
+    this.fromField=undefined
+    this.toField=undefined
+    this.diffPrevWeights=undefined
+    this.diffPrevTubeWeights=undefined
+    this.diffNextWeights=undefined
+    this.diffNextTubeWeights=undefined
+    this.pendingSeq=false
+    this.activeProfile=transitionProfileFor('none')
+    this.dissolveProgress=0
+    this.flightTime=0
+    this.settleProgress=0
+
+    const finalGeom=buildMorphFinalGeometry(morph)
+    const {mid:nextMid,radius:nextRadius}=modelBounds(finalGeom)
+    const allow=this.transitionsAllowed()
+    if(!allow){
+      this.activeMorph=null
+      this.morphElapsed=0
+      this.morphSampledT=0
+      this.fitInterp=false
+      this.phase='idle'
+      this.reason='none'
+      this.transitionMode='global'
+      this.bindAndApplyModel(finalGeom)
+      this.setShaderDiffFade(1)
+      this.mid.copy(nextMid);this.radius=nextRadius
+      if(fit)this.action('fit')
+      this.syncDataset()
+      if(!hadPrevModel)this.renderSync()
+      this.invalidate()
+      return
+    }
+
+    const base=morph.base
+    const kf0=morph.keyframes[0]
+    this.morphPosBuf=ensureFloat32Buf(this.morphPosBuf,base.positions.length)
+    this.morphNormBuf=ensureFloat32Buf(this.morphNormBuf,base.normals.length)
+    this.morphAoBuf=ensureFloat32Buf(this.morphAoBuf,base.ao.length)
+    this.morphFieldBuf=ensureFloat32Buf(this.morphFieldBuf,base.field.length)
+    this.morphTubePosBuf=ensureFloat32Buf(this.morphTubePosBuf,base.tube.vertices.length)
+    this.morphTubeNormBuf=ensureFloat32Buf(this.morphTubeNormBuf,base.tube.normals.length)
+    this.morphTubeAoBuf=ensureFloat32Buf(this.morphTubeAoBuf,base.tube.ao.length)
+    this.morphTubeFieldBuf=ensureFloat32Buf(this.morphTubeFieldBuf,base.tube.field.length)
+
+    this.morphPosBuf.set(kf0.positions)
+    this.morphNormBuf.set(kf0.normals)
+    this.morphAoBuf.set(base.ao)
+    this.morphFieldBuf.set(base.field)
+    this.morphTubePosBuf.set(kf0.tubeVertices)
+    this.morphTubeNormBuf.set(kf0.tubeNormals)
+    this.morphTubeAoBuf.set(base.tube.ao)
+    this.morphTubeFieldBuf.set(base.tube.field)
+
+    const morphModel:Geometry={
+      ...base,
+      positions:this.morphPosBuf,
+      normals:this.morphNormBuf,
+      ao:this.morphAoBuf,
+      field:this.morphFieldBuf,
+      boundingRadius:kf0.boundingRadius,
+      tube:{
+        ...base.tube,
+        vertices:this.morphTubePosBuf,
+        normals:this.morphTubeNormBuf,
+        ao:this.morphTubeAoBuf,
+        field:this.morphTubeFieldBuf,
+      },
+    }
+
+    this.fromMid.copy(this.mid);this.fromRadius=this.radius
+    this.fromPan.copy(this.pan);this.fromZoom=this.zoom
+    this.toMid.copy(nextMid);this.toRadius=nextRadius
+    if(fit){
+      this.toPan.set(0,0);this.toZoom=1
+    }else{
+      this.toPan.copy(this.pan);this.toZoom=this.zoom
+    }
+    this.fitInterp=hadPrevModel
+
+    this.activeMorph=morph
+    this.morphElapsed=0
+    this.morphSampledT=0
+    this.phase='morphing'
+    this.reason='layout-morph'
+    this.transitionMode='layout-morph'
+    this.seq++
+    this.bindAndApplyModel(morphModel)
+    this.setShaderDiffFade(1)
+    if(!this.fitInterp){
+      this.mid.set(kf0.mid[0],kf0.mid[1],kf0.mid[2])
+      this.radius=kf0.boundingRadius+base.radius*1.4
+      this.pan.copy(this.toPan);this.zoom=this.toZoom
+    }
+    this.syncDataset()
+    this.startClockIfIdle()
+    this.invalidate()
+  }
+  setModel(model:Geometry,fit:boolean,reason:TransitionReason='none',diffMeta?:SetModelDiffMeta){
+    const hadModel=Boolean(this.model)
+    if(this.activeMorph)this.cancelTransition()
     if(this.model===model&&!this.pendingModel){
       if(this.phase!=='idle')this.cancelTransition()
       if(fit)this.action('fit')
@@ -501,14 +934,28 @@ export class Viewer {
           this.phase='idle';this.reason='none';this.activeProfile=transitionProfileFor('none')
           this.dissolveProgress=0;this.flightTime=0;this.settleProgress=0
           this.pendingSeq=false;this.pendingModel=undefined;this.fitInterp=false
-          this.syncDataset()
         }
+        this.diffPrevWeights=undefined
+        this.diffPrevTubeWeights=undefined
+        this.diffNextWeights=undefined
+        this.diffNextTubeWeights=undefined
+        this.transitionMode='global'
         this.bindAndApplyModel(model)
+        this.setShaderDiffFade(1)
+        this.syncDataset()
         this.mid.copy(nextMid);this.radius=nextRadius
         if(fit)this.action('fit')
+        if(!hadModel)this.renderSync()
         this.invalidate()
         return
       }
+      this.diffPrevWeights=undefined
+      this.diffPrevTubeWeights=undefined
+      this.diffNextWeights=undefined
+      this.diffNextTubeWeights=undefined
+      this.transitionMode='global'
+      this.applyDiffWeights()
+      this.setShaderDiffFade(1)
       this.toField=this.sampleOrCachedField(model)
       this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
       if(this.fromField)this.pass?.setFields(this.fromField,this.toField)
@@ -525,9 +972,106 @@ export class Viewer {
       }else{
         this.toMid.copy(nextMid);this.toRadius=nextRadius
       }
+      this.syncDataset()
       this.invalidate()
       return
     }
+
+    let useLocalDiff=false
+    let resolvedDiff:BraidEditDiff|undefined
+    if(reason==='braid-edit'&&this.model&&this.model!==model){
+      resolvedDiff=diffMeta?.diff??computeBraidEditDiff(
+        diffMeta?.prevSurface??this.model.surfaceInfo,
+        diffMeta?.nextSurface??model.surfaceInfo,
+        false,
+      )
+      if(resolvedDiff.mode==='local-diff'){
+        useLocalDiff=true
+      }
+    }
+
+    if(useLocalDiff&&resolvedDiff&&this.model){
+      const prevW=computeDiffVertexWeights(this.model,resolvedDiff.changedBands,resolvedDiff.totalBands)
+      const nextW=computeDiffVertexWeights(model,resolvedDiff.changedBands,resolvedDiff.totalBands)
+      this.transitionMode='local-diff'
+      this.diffPrevWeights=prevW.surfaceWeights
+      this.diffPrevTubeWeights=prevW.tubeWeights
+      this.diffNextWeights=nextW.surfaceWeights
+      this.diffNextTubeWeights=nextW.tubeWeights
+
+      const nextTo=sampleDiffKnotField(model,this.look,PARTICLE_BUDGET_GPU,this.seeds,nextW.surfaceWeights)
+      if(this.phase==='dissolving'){
+        if(!this.fromField||this.dissolveProgress<.35){
+          this.fromField=sampleDiffKnotField(this.model,this.look,PARTICLE_BUDGET_GPU,this.seeds,prevW.surfaceWeights)
+        }
+        this.toField=nextTo
+        if(this.dissolveProgress<1){
+          this.pendingModel=model
+          this.applyDiffWeights(prevW.surfaceWeights,prevW.tubeWeights)
+        }else{
+          this.pendingModel=undefined
+          this.bindAndApplyModel(model,nextW.surfaceWeights,nextW.tubeWeights)
+        }
+      }else if(this.phase==='idle'||!this.fromField||!this.toField){
+        this.fromField=sampleDiffKnotField(this.model,this.look,PARTICLE_BUDGET_GPU,this.seeds,prevW.surfaceWeights)
+        this.toField=nextTo
+        this.dissolveProgress=0
+        this.pendingModel=model
+        this.applyDiffWeights(prevW.surfaceWeights,prevW.tubeWeights)
+      }else{
+        captureFlightSnapshot(this.fromField,this.toField,this.seeds,this.currentFlightParams(),this.fromField)
+        this.toField=nextTo
+        if(this.pendingModel){
+          this.pendingModel=model
+          this.applyDiffWeights(prevW.surfaceWeights,prevW.tubeWeights)
+        }else if(this.phase==='settling'&&this.settleProgress>.001){
+          this.pendingModel=model
+          this.dissolveProgress=clamp(1-this.settleProgress*.9,.08,1)
+          this.applyDiffWeights(prevW.surfaceWeights,prevW.tubeWeights)
+        }else{
+          this.pendingModel=undefined
+          this.bindAndApplyModel(model,nextW.surfaceWeights,nextW.tubeWeights)
+          this.dissolveProgress=1
+        }
+      }
+
+      this.flightTime=0
+      this.settleProgress=0
+      this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
+
+      this.fromMid.copy(this.mid);this.fromRadius=this.radius
+      this.fromPan.copy(this.pan);this.fromZoom=this.zoom
+      this.toMid.copy(nextMid);this.toRadius=nextRadius
+      if(fit){
+        this.toPan.set(0,0);this.toZoom=1
+      }else{
+        this.toPan.copy(this.pan);this.toZoom=this.zoom
+      }
+      this.fitInterp=Boolean(this.model)
+      if(!this.fitInterp){
+        this.mid.copy(nextMid);this.radius=nextRadius
+        this.pan.copy(this.toPan);this.zoom=this.toZoom
+      }
+
+      this.activeProfile=transitionProfileFor(reason,this.transitionTiming())
+      this.pass?.setFields(this.fromField,this.toField)
+      this.phase='morphing'
+      this.reason=reason
+      if(!this.pendingSeq)this.seq++
+      this.pendingSeq=false
+      this.syncDataset()
+      this.startClockIfIdle()
+      this.invalidate()
+      return
+    }
+
+    this.diffPrevWeights=undefined
+    this.diffPrevTubeWeights=undefined
+    this.diffNextWeights=undefined
+    this.diffNextTubeWeights=undefined
+    this.transitionMode='global'
+    this.applyDiffWeights()
+    this.setShaderDiffFade(1)
 
     const nextTo=this.sampleOrCachedField(model)
     if(this.phase==='dissolving'){
@@ -642,10 +1186,22 @@ export class Viewer {
         this.activeProfile=newP
       }
     }
-    if(!newMesh&&this.phase!=='idle'&&fieldVisualChanged){
+    if(!newMesh&&this.phase!=='idle'&&this.transitionMode!=='layout-morph'&&fieldVisualChanged){
       const targetModel=this.pendingModel??this.model
       if(targetModel&&this.fromField){
-        this.toField=this.sampleOrCachedField(targetModel)
+        if(this.transitionMode==='local-diff'){
+          const isDissolving=Boolean(this.pendingModel)
+          const nextW=this.diffNextWeights
+          const prevW=this.diffPrevWeights
+          if(this.model&&prevW&&isDissolving){
+            this.fromField=sampleDiffKnotField(this.model,this.look,PARTICLE_BUDGET_GPU,this.seeds,prevW)
+          }
+          this.toField=nextW
+            ?sampleDiffKnotField(targetModel,this.look,PARTICLE_BUDGET_GPU,this.seeds,nextW)
+            :this.sampleOrCachedField(targetModel)
+        }else{
+          this.toField=this.sampleOrCachedField(targetModel)
+        }
         this.cpuPicks=selectStratifiedIndices(this.toField,this.seeds,PARTICLE_BUDGET_CPU)
         this.pass?.setFields(this.fromField,this.toField)
       }
@@ -665,8 +1221,12 @@ export class Viewer {
     this.invalidate()
   }
   playback(ride:Ride,spin:boolean){
+    const wasRide=this.ride.on
     if(ride.restart!==this.ride.restart||ride.track!==this.ride.track||ride.on!==this.ride.on){this.path=undefined;this.angle=0}
-    this.ride=ride;this.spin=spin;this.last=0;this.invalidate()
+    if(ride.on||spin)this.cancelRotInterp()
+    this.ride=ride;this.spin=spin;this.last=0
+    if(wasRide&&!ride.on)this.emitCameraChange()
+    this.invalidate()
   }
   private camera(w:number,h:number){
     const aspect=w/h,r=this.radius,look=this.look
@@ -749,8 +1309,10 @@ export class Viewer {
     if(!this.model)return
     if(isExport){
       const savedModel=this.model
-      const exportTarget=this.pendingModel??this.model
-      const swapped=Boolean(this.pendingModel&&this.pendingModel!==this.model)
+      const exportTarget=this.activeMorph
+        ?buildMorphFinalGeometry(this.activeMorph)
+        :(this.pendingModel??this.model)
+      const swapped=Boolean(exportTarget&&exportTarget!==this.model)
       const savedMid=this.mid.clone()
       const savedRadius=this.radius
       const savedPan=this.pan.clone()
@@ -761,6 +1323,7 @@ export class Viewer {
           this.bindAndApplyModel(exportTarget)
           if(savedBand>=0){this.band=-2;this.select(savedBand)}
         }
+        this.setShaderDiffFade(1)
         if(this.fitInterp){
           this.mid.copy(this.toMid)
           this.radius=this.toRadius
@@ -782,7 +1345,10 @@ export class Viewer {
         }
       }finally{
         if(swapped&&savedModel){
-          this.bindAndApplyModel(savedModel)
+          const isDiffDissolve=this.transitionMode==='local-diff'&&Boolean(this.pendingModel)
+          const sw=this.transitionMode==='local-diff'?(isDiffDissolve?this.diffPrevWeights:this.diffNextWeights):undefined
+          const tw=this.transitionMode==='local-diff'?(isDiffDissolve?this.diffPrevTubeWeights:this.diffNextTubeWeights):undefined
+          this.bindAndApplyModel(savedModel,sw,tw)
           if(savedBand>=0){this.band=-2;this.select(savedBand)}
         }
         this.mid.copy(savedMid)
@@ -799,12 +1365,21 @@ export class Viewer {
       if(this.cpu){this.soft.width=width;this.soft.height=height}
       else this.gpu!.setSize(width,height,false)
     }
-    const meshAlpha=this.currentMeshAlpha()
-    const particleAlpha=this.currentParticleAlpha()
+    const isMorph=this.transitionMode==='layout-morph'&&Boolean(this.activeMorph)
+    const isLocalDiff=this.transitionMode==='local-diff'&&this.phase!=='idle'
+    const meshAlpha=isMorph?1:this.currentMeshAlpha()
+    const particleAlpha=isMorph?0:this.currentParticleAlpha()
     const t0=performance.now()
     if(this.cpu){
       const ctx=this.soft.getContext('2d');if(!ctx)throw Error('Canvas unavailable')
-      if(meshAlpha>.001){
+      if(isLocalDiff){
+        const isDissolving=Boolean(this.pendingModel)
+        software(ctx,this.model,cam,this.look,this.band,1,{
+          diffFade:meshAlpha,
+          diffWeights:isDissolving?this.diffPrevWeights:this.diffNextWeights,
+          tubeDiffWeights:isDissolving?this.diffPrevTubeWeights:this.diffNextTubeWeights,
+        })
+      }else if(meshAlpha>.001){
         software(ctx,this.model,cam,this.look,this.band,meshAlpha)
       }else{
         ctx.clearRect(0,0,width,height)
@@ -813,8 +1388,9 @@ export class Viewer {
         const focusDistance=cam.position.distanceTo(this.mid)
         softwareParticles(ctx,this.fromField,this.toField,this.seeds,this.cpuPicks,this.currentFlightParams(),particleAlpha,cam,this.look,focusDistance)
       }
-      this.lastDrawCalls=(meshAlpha>.001?(this.look.surface||this.look.wire?1:0)+(this.look.boundary?1:0):0)+(particleAlpha>.001?1:0)
-      this.lastTriangles=meshAlpha>.001?((this.look.surface||this.look.wire)?this.model.faces.length/3:0)+(this.look.boundary?this.model.tube.faces.length/3:0):0
+      const drewMesh=isLocalDiff||meshAlpha>.001
+      this.lastDrawCalls=(drewMesh?(this.look.surface||this.look.wire?1:0)+(this.look.boundary?1:0):0)+(particleAlpha>.001?1:0)
+      this.lastTriangles=drewMesh?((this.look.surface||this.look.wire)?this.model.faces.length/3:0)+(this.look.boundary?this.model.tube.faces.length/3:0):0
     }else{
       const gl=this.gpu!.getContext() as WebGL2RenderingContext
       this.pollGpuTimer(gl)
@@ -828,20 +1404,27 @@ export class Viewer {
       this.gpu!.getDrawingBufferSize(this.bufSize)
       const bufW=Math.max(1,this.bufSize.x)
       const bufH=Math.max(1,this.bufSize.y)
-      if(meshAlpha>=.999){
+      if(isLocalDiff){
+        this.setShaderDiffFade(meshAlpha)
         this.gpu!.setRenderTarget(null)
         this.gpu!.render(this.scene,cam)
-      }else if(meshAlpha>.001&&this.pass){
-        const target=this.pass.beginSceneFade(this.gpu!,bufW,bufH)
-        this.gpu!.render(this.scene,cam)
-        this.pass.compositeSceneFade(this.gpu!,target,meshAlpha)
       }else{
-        const prevClearAlpha=this.gpu!.getClearAlpha()
-        this.gpu!.getClearColor(this.tmpColor)
-        this.gpu!.setRenderTarget(null)
-        this.gpu!.setClearColor(0x000000,0)
-        this.gpu!.clear(true,true,false)
-        this.gpu!.setClearColor(this.tmpColor,prevClearAlpha)
+        this.setShaderDiffFade(1)
+        if(meshAlpha>=.999){
+          this.gpu!.setRenderTarget(null)
+          this.gpu!.render(this.scene,cam)
+        }else if(meshAlpha>.001&&this.pass){
+          const target=this.pass.beginSceneFade(this.gpu!,bufW,bufH)
+          this.gpu!.render(this.scene,cam)
+          this.pass.compositeSceneFade(this.gpu!,target,meshAlpha)
+        }else{
+          const prevClearAlpha=this.gpu!.getClearAlpha()
+          this.gpu!.getClearColor(this.tmpColor)
+          this.gpu!.setRenderTarget(null)
+          this.gpu!.setClearColor(0x000000,0)
+          this.gpu!.clear(true,true,false)
+          this.gpu!.setClearColor(this.tmpColor,prevClearAlpha)
+        }
       }
       if(particleAlpha>.001&&this.pass&&this.fromField&&this.toField){
         this.pass.renderParticles(this.gpu!,{
@@ -867,6 +1450,79 @@ export class Viewer {
   }
   private advanceTransition(dt:number){
     if(this.phase==='idle')return
+    if(this.transitionMode==='layout-morph'&&this.activeMorph){
+      this.morphElapsed=Math.min(LAYOUT_MORPH_SECONDS,this.morphElapsed+dt)
+      const t=clamp(this.morphElapsed/LAYOUT_MORPH_SECONDS,0,1)
+      const s=t*t*t*(10-15*t+6*t*t)
+      const e=clamp(s+.08*Math.sin(Math.PI*s)*(1-s),0,1)
+      this.morphSampledT=e
+
+      const morph=this.activeMorph
+      const frameBounds=sampleMorphFrame(
+        morph,
+        e,
+        this.morphPosBuf!,
+        this.morphNormBuf!,
+        this.morphTubePosBuf!,
+        this.morphTubeNormBuf!,
+      )
+      lerpFloat32(morph.base.ao,morph.toAo,e,this.morphAoBuf!)
+      lerpFloat32(morph.base.field,morph.toField,e,this.morphFieldBuf!)
+      lerpFloat32(morph.base.tube.ao,morph.toTubeAo,e,this.morphTubeAoBuf!)
+      lerpFloat32(morph.base.tube.field,morph.toTubeField,e,this.morphTubeFieldBuf!)
+
+      for(const geo of [this.skin.geometry,this.link.geometry]){
+        for(const name of ['position','normal','ao','field']){
+          const attr=geo.getAttribute(name)
+          if(attr)attr.needsUpdate=true
+        }
+      }
+      const hPos=this.highlight.geometry.getAttribute('position')
+      if(hPos)hPos.needsUpdate=true
+      if(this.model){
+        this.model.boundingRadius=frameBounds.boundingRadius
+      }
+
+      if(this.fitInterp){
+        this.mid.lerpVectors(this.fromMid,this.toMid,s)
+        this.radius=this.fromRadius+(this.toRadius-this.fromRadius)*s
+        this.pan.lerpVectors(this.fromPan,this.toPan,s)
+        const lz0=Math.log(Math.max(this.fromZoom,1e-4))
+        const lz1=Math.log(Math.max(this.toZoom,1e-4))
+        this.zoom=Math.exp(lz0+(lz1-lz0)*s)
+      }else{
+        this.mid.set(frameBounds.mid[0],frameBounds.mid[1],frameBounds.mid[2])
+        this.radius=frameBounds.boundingRadius+morph.base.radius*1.4
+      }
+
+      if(t>=1){
+        const finalGeom=buildMorphFinalGeometry(morph)
+        const needsRebind=Boolean(morph.finalRefined)
+        this.activeMorph=null
+        this.morphElapsed=0
+        this.morphSampledT=0
+        if(needsRebind){
+          this.bindAndApplyModel(finalGeom)
+        }else if(this.model){
+          this.model.min=finalGeom.min
+          this.model.max=finalGeom.max
+          this.model.boundingRadius=finalGeom.boundingRadius
+          this.model.surfaceInfo=finalGeom.surfaceInfo
+        }
+        if(this.fitInterp){
+          this.mid.copy(this.toMid)
+          this.radius=this.toRadius
+          this.pan.copy(this.toPan)
+          this.zoom=this.toZoom
+          this.fitInterp=false
+        }
+        this.phase='idle'
+        this.reason='none'
+        this.transitionMode='global'
+        this.syncDataset()
+      }
+      return
+    }
     const p=this.activeProfile
     if(this.phase==='dissolving'){
       this.dissolveProgress=p.dissolveSeconds>1e-6?Math.min(1,this.dissolveProgress+dt/p.dissolveSeconds):1
@@ -876,7 +1532,13 @@ export class Viewer {
     if(this.phase==='morphing'){
       this.dissolveProgress=p.meshFadeOutSeconds>1e-6?Math.min(1,this.dissolveProgress+dt/p.meshFadeOutSeconds):1
       if(this.pendingModel&&this.dissolveProgress>=1){
-        if(this.pendingModel!==this.model)this.bindAndApplyModel(this.pendingModel)
+        if(this.pendingModel!==this.model){
+          if(this.transitionMode==='local-diff'){
+            this.bindAndApplyModel(this.pendingModel,this.diffNextWeights,this.diffNextTubeWeights)
+          }else{
+            this.bindAndApplyModel(this.pendingModel)
+          }
+        }
         this.pendingModel=undefined
       }
       if(this.dissolveProgress>=.78){
@@ -903,6 +1565,13 @@ export class Viewer {
           this.zoom=this.toZoom
           this.fitInterp=false
         }
+        this.diffPrevWeights=undefined
+        this.diffPrevTubeWeights=undefined
+        this.diffNextWeights=undefined
+        this.diffNextTubeWeights=undefined
+        this.transitionMode='global'
+        this.applyDiffWeights()
+        this.setShaderDiffFade(1)
         this.phase='idle'
         this.reason='none'
         this.activeProfile=transitionProfileFor('none')
@@ -919,8 +1588,9 @@ export class Viewer {
     if(!this.model||!this.active||document.hidden)return
     const dt=this.last?clamp((now-this.last)/1000,0,.05):0;this.last=now
     this.advanceTransition(dt)
+    this.updateRotInterp(dt)
     const spinning=this.ride.on?!this.ride.paused:this.spin
-    const moving=spinning||this.phase!=='idle'
+    const moving=spinning||this.phase!=='idle'||this.rotInterp
     this.isMoving=moving
     if(spinning){
       if(this.ride.on)this.angle=(this.angle+dt*this.ride.speed/22)%1
@@ -947,6 +1617,7 @@ export class Viewer {
       if(!this.cpu){this.fallback();return}
       this.error(String(e));return
     }
+    this.emitCameraChange()
     if(moving)this.invalidate()
   }
   async image(scale:number,format:'png'|'jpeg',quality:number,transparent:boolean){

@@ -1,10 +1,19 @@
 #![cfg_attr(not(feature = "smoke"), windows_subsystem = "windows")]
 
 mod assets;
+mod bridge;
 #[cfg(feature = "smoke")]
 mod smoke;
+mod splash;
 
-use std::{env, error::Error, fs, io, path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    error::Error,
+    fs, io,
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 use tao::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
@@ -34,7 +43,35 @@ use wry::{
     WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
-enum HostEvent {
+const SPLASH_FAILSAFE: Duration = Duration::from_secs(5);
+const SPLASH_FADE: Duration = Duration::from_millis(180);
+
+pub enum HostEvent {
+    AppReady,
+    AppProgress {
+        percent: u8,
+        stage: String,
+    },
+    WindowDrag,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
+    WindowQueryState,
+    KnotInfoFetch {
+        request_id: String,
+        knot_id: String,
+    },
+    KnotInfoResult {
+        request_id: String,
+        knot_id: String,
+        ok: bool,
+        html: Option<String>,
+        error: Option<String>,
+    },
+    ExternalOpen {
+        target: bridge::ExternalTarget,
+        knot_id: String,
+    },
     Fullscreen(bool),
     RecoverRender(String),
     Crashed,
@@ -87,7 +124,7 @@ fn show_error(message: &str) {
 }
 
 /// Bound the initial client area using the monitor's actual work area, its
-/// current DPI and the measured non-client border, including the title bar.
+/// current DPI and any non-client border (0 for frameless windows).
 fn fit_window(window: &Window) {
     let Some(screen) = window.primary_monitor() else {
         return;
@@ -195,6 +232,38 @@ fn attach_events(view: &WebView, proxy: EventLoopProxy<HostEvent>) -> windows_co
     Ok(())
 }
 
+fn current_window_state(window: &Window) -> (bool, bool) {
+    (window.is_maximized(), window.fullscreen().is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reveal_main(
+    main_window: &Window,
+    main_view: &WebView,
+    splash: &Option<splash::SplashScreen>,
+    revealed: &mut bool,
+    splash_closing: &mut bool,
+    splash_drop_at: &mut Option<Instant>,
+    last_window_state: &mut (bool, bool),
+) {
+    if *revealed {
+        return;
+    }
+    *revealed = true;
+    *splash_closing = true;
+    if let Some(s) = splash {
+        s.set_progress(100, "Ready");
+    }
+    main_window.set_visible(true);
+    let _ = main_view.focus();
+    *last_window_state = current_window_state(main_window);
+    bridge::emit_window_state(main_view, last_window_state.0, last_window_state.1);
+    if let Some(s) = splash {
+        s.begin_fade();
+        *splash_drop_at = Some(Instant::now() + SPLASH_FADE);
+    }
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let version = wry::webview_version().map_err(|e| format!(
         "无法启动，请安装或修复 Microsoft Edge WebView2 运行时。\nInstall or repair Microsoft Edge WebView2 Runtime.\n\n{e}"
@@ -217,11 +286,21 @@ fn run() -> Result<(), Box<dyn Error>> {
     })?;
     let mut context = WebContext::new(Some(profile));
     let mut events = EventLoopBuilder::<HostEvent>::with_user_event().build();
-    let window = WindowBuilder::new()
+
+    let mut splash = Some(splash::SplashScreen::new(&events, &mut context, &version)?);
+    let mut splash_id = splash.as_ref().map(splash::SplashScreen::id);
+    if let Some(ref s) = splash {
+        s.show();
+        s.set_progress(25, "Initializing WebView2 runtime…");
+    }
+
+    let main_window = WindowBuilder::new()
         .with_title("Isotopia")
         .with_inner_size(LogicalSize::new(1200., 800.))
-        .with_visible(false)
+        .with_decorations(false)
         .with_resizable(true)
+        .with_undecorated_shadow(true)
+        .with_visible(false)
         .with_window_icon(Some(Icon::from_resource(
             32512,
             Some(PhysicalSize::new(32, 32)),
@@ -231,7 +310,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some(PhysicalSize::new(64, 64)),
         )?))
         .build(&events)?;
-    fit_window(&window);
+    fit_window(&main_window);
+    let main_id = main_window.id();
 
     let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_https_scheme(true)
@@ -240,6 +320,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         .with_navigation_handler(|url| assets::internal(&url))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_download_started_handler(|url, path| assets::download_allowed(&url, path))
+        .with_background_color((15, 23, 21, 255))
+        .with_initialization_script("window.__ISOTOPIA_DESKTOP__ = true;")
         .with_general_autofill_enabled(false)
         .with_browser_accelerator_keys(false)
         .with_devtools(false)
@@ -252,43 +334,160 @@ fn run() -> Result<(), Box<dyn Error>> {
             PermissionKind::AutomaticDownloads => PermissionResponse::Default,
             _ => PermissionResponse::Deny,
         });
+    let builder = bridge::install_ipc(builder, events.create_proxy());
     #[cfg(feature = "smoke")]
-    let builder = smoke::install(builder, events.create_proxy());
-    let view = builder.build(&window).map_err(|e| {
+    let builder = smoke::install(builder);
+    let main_view = builder.build(&main_window).map_err(|e| {
         format!(
             "无法创建窗口。请更新 WebView2 运行时。\nCannot initialize WebView2 {version}.\n\n{e}"
         )
     })?;
-    attach_events(&view, events.create_proxy())?;
-    window.set_visible(true);
-    let _ = view.focus();
+    attach_events(&main_view, events.create_proxy())?;
+
+    if let Some(ref s) = splash {
+        s.set_progress(55, "Loading studio bundle…");
+    }
+
+    let ipc_proxy = events.create_proxy();
     #[cfg(feature = "smoke")]
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-    let mut render_recoveries: Vec<std::time::Instant> = Vec::new();
+    let smoke_deadline = Instant::now() + Duration::from_secs(25);
+    let reveal_deadline = Instant::now() + SPLASH_FAILSAFE;
+    let mut revealed = false;
+    let mut splash_closing = false;
+    let mut splash_drop_at: Option<Instant> = None;
+    let mut last_window_state = current_window_state(&main_window);
+    let mut render_recoveries: Vec<Instant> = Vec::new();
+
     let code = events.run_return(|event, _, flow| {
-        *flow = ControlFlow::Wait;
+        let now = Instant::now();
         #[cfg(feature = "smoke")]
-        {
-            *flow = ControlFlow::WaitUntil(deadline);
-            if std::time::Instant::now() >= deadline {
-                *flow = ControlFlow::ExitWithCode(3);
-                return;
-            }
+        if now >= smoke_deadline {
+            *flow = ControlFlow::ExitWithCode(3);
+            return;
         }
+
+        if !revealed && now >= reveal_deadline {
+            reveal_main(
+                &main_window,
+                &main_view,
+                &splash,
+                &mut revealed,
+                &mut splash_closing,
+                &mut splash_drop_at,
+                &mut last_window_state,
+            );
+        }
+        if splash_drop_at.is_some_and(|t| now >= t) {
+            splash_drop_at = None;
+            splash_id = None;
+            splash = None;
+        }
+
         match event {
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                *flow = ControlFlow::ExitWithCode(if cfg!(feature = "smoke") { 2 } else { 0 });
+                if splash_id == Some(window_id) {
+                    if !splash_closing {
+                        *flow = ControlFlow::ExitWithCode(0);
+                        return;
+                    }
+                } else if window_id == main_id {
+                    *flow =
+                        ControlFlow::ExitWithCode(if cfg!(feature = "smoke") { 2 } else { 0 });
+                    return;
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(_) | WindowEvent::Moved(_),
+                ..
+            } if window_id == main_id => {
+                let state = current_window_state(&main_window);
+                if state != last_window_state {
+                    last_window_state = state;
+                    bridge::emit_window_state(&main_view, state.0, state.1);
+                }
+            }
+            Event::UserEvent(HostEvent::AppProgress { percent, stage }) => {
+                if !splash_closing
+                    && let Some(ref s) = splash
+                {
+                    s.set_progress(percent, &stage);
+                }
+            }
+            Event::UserEvent(HostEvent::AppReady) => {
+                reveal_main(
+                    &main_window,
+                    &main_view,
+                    &splash,
+                    &mut revealed,
+                    &mut splash_closing,
+                    &mut splash_drop_at,
+                    &mut last_window_state,
+                );
+            }
+            Event::UserEvent(HostEvent::WindowDrag) => {
+                let _ = main_window.drag_window();
+            }
+            Event::UserEvent(HostEvent::WindowMinimize) => {
+                main_window.set_minimized(true);
+            }
+            Event::UserEvent(HostEvent::WindowToggleMaximize) => {
+                main_window.set_maximized(!main_window.is_maximized());
+                let state = current_window_state(&main_window);
+                if state != last_window_state {
+                    last_window_state = state;
+                    bridge::emit_window_state(&main_view, state.0, state.1);
+                }
+            }
+            Event::UserEvent(HostEvent::WindowClose) => {
+                *flow = ControlFlow::ExitWithCode(0);
+                return;
+            }
+            Event::UserEvent(HostEvent::WindowQueryState) => {
+                let state = current_window_state(&main_window);
+                last_window_state = state;
+                bridge::emit_window_state(&main_view, state.0, state.1);
+            }
+            Event::UserEvent(HostEvent::KnotInfoFetch {
+                request_id,
+                knot_id,
+            }) => {
+                bridge::spawn_knotinfo_fetch(request_id, knot_id, ipc_proxy.clone());
+            }
+            Event::UserEvent(HostEvent::KnotInfoResult {
+                request_id,
+                knot_id,
+                ok,
+                html,
+                error,
+            }) => {
+                bridge::emit_knotinfo_result(
+                    &main_view,
+                    &request_id,
+                    &knot_id,
+                    ok,
+                    html.as_deref(),
+                    error.as_deref(),
+                );
+            }
+            Event::UserEvent(HostEvent::ExternalOpen { target, knot_id }) => {
+                bridge::open_external(target, &knot_id);
             }
             Event::UserEvent(HostEvent::Fullscreen(enabled)) => {
-                window.set_fullscreen(enabled.then_some(Fullscreen::Borderless(None)));
+                main_window.set_fullscreen(enabled.then_some(Fullscreen::Borderless(None)));
+                let state = current_window_state(&main_window);
+                if state != last_window_state {
+                    last_window_state = state;
+                    bridge::emit_window_state(&main_view, state.0, state.1);
+                }
             }
             Event::UserEvent(HostEvent::RecoverRender(detail)) => {
-                let now = std::time::Instant::now();
-                render_recoveries
-                    .retain(|t| now.duration_since(*t) < std::time::Duration::from_secs(30));
+                let now = Instant::now();
+                render_recoveries.retain(|t| now.duration_since(*t) < Duration::from_secs(30));
                 if render_recoveries.len() >= 3 {
                     eprintln!(
                         "WebView2 render process failed repeatedly ({detail}); aborting recovery."
@@ -298,12 +497,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 render_recoveries.push(now);
                 eprintln!("Reloading WebView2 after render failure ({detail})...");
-                if let Err(err) = view.reload().or_else(|_| view.load_url(assets::HOME)) {
+                if let Err(err) = main_view
+                    .reload()
+                    .or_else(|_| main_view.load_url(assets::HOME))
+                {
                     eprintln!("WebView2 reload failed ({err}); exiting.");
                     *flow = ControlFlow::ExitWithCode(1);
+                    return;
                 }
+                last_window_state = current_window_state(&main_window);
+                bridge::emit_window_state(&main_view, last_window_state.0, last_window_state.1);
             }
-            Event::UserEvent(HostEvent::Crashed) => *flow = ControlFlow::ExitWithCode(1),
+            Event::UserEvent(HostEvent::Crashed) => {
+                *flow = ControlFlow::ExitWithCode(1);
+                return;
+            }
             #[cfg(feature = "smoke")]
             Event::UserEvent(HostEvent::Probe(status)) => {
                 println!("WebView2 {version} / {status:?}");
@@ -312,11 +520,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                 } else {
                     0
                 });
+                return;
             }
             _ => {}
         }
+
+        #[cfg(feature = "smoke")]
+        let mut next_wake = Some(smoke_deadline);
+        #[cfg(not(feature = "smoke"))]
+        let mut next_wake: Option<Instant> = None;
+        if !revealed {
+            next_wake = Some(next_wake.map_or(reveal_deadline, |t| t.min(reveal_deadline)));
+        }
+        if let Some(drop_at) = splash_drop_at {
+            next_wake = Some(next_wake.map_or(drop_at, |t| t.min(drop_at)));
+        }
+        *flow = next_wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
     });
-    drop(view);
+
+    drop(splash);
+    drop(main_view);
     match code {
         0 => Ok(()),
         2 => Err("Window closed before smoke completed".into()),

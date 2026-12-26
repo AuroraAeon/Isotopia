@@ -1,4 +1,4 @@
-import {Color, DoubleSide, ShaderMaterial, Vector3} from 'three'
+import {Color, DoubleSide, MeshBasicMaterial, ShaderMaterial, Vector3} from 'three'
 import type { Look } from './style.ts'
 
 // Render both sides in the same pass. The interpolated normal describes the
@@ -10,9 +10,11 @@ const vertexShader = `
  varying vec3 vPaint;
  varying vec2 vAo;
  varying vec2 vField;
+ varying float vDiffWeight;
  attribute vec3 colorway;
  attribute vec2 ao;
  attribute vec2 field;
+ attribute float aDiffWeight;
  uniform float swell;
  void main(){
    vec3 displaced = position + normal * swell;
@@ -23,6 +25,7 @@ const vertexShader = `
    vPaint = colorway;
    vAo = ao;
    vField = field;
+   vDiffWeight = aDiffWeight;
    gl_Position = projectionMatrix * p;
  }`
 const fragmentShader = `
@@ -32,12 +35,14 @@ const fragmentShader = `
  varying vec3 vPaint;
  varying vec2 vAo;
  varying vec2 vField;
+ varying float vDiffWeight;
  uniform vec3 front;
  uniform vec3 back;
  uniform float flatLight;
  uniform float shine;
  uniform vec3 key;
  uniform float alpha;
+ uniform float uDiffFade;
  uniform float useColors;
  uniform float pattern;
  uniform float repeatRate;
@@ -202,19 +207,37 @@ const fragmentShader = `
 
    vec3 rgb = diffuse + specKey + specSoft + specRim + envSheen;
    rgb = PBRNeutralToneMapping(max(rgb, 0.0));
-   gl_FragColor = vec4(rgb, alpha);
+   float effectiveAlpha = alpha * mix(1.0, uDiffFade, clamp(vDiffWeight, 0.0, 1.0));
+   if(effectiveAlpha <= 0.002) discard;
+   gl_FragColor = vec4(rgb, effectiveAlpha);
    #include <colorspace_fragment>
  }`
 export function material(pipe=false){
   const result=new ShaderMaterial({side:DoubleSide,vertexShader,fragmentShader,uniforms:{
     front:{value:new Color()},back:{value:new Color()},key:{value:new Vector3()},
-    swell:{value:0},flatLight:{value:0},shine:{value:0},alpha:{value:1},
+    swell:{value:0},flatLight:{value:0},shine:{value:0},alpha:{value:1},uDiffFade:{value:1},
     useColors:{value:0},pipe:{value:+pipe},pattern:{value:0},repeatRate:{value:1}
   }})
-  Object.assign(result.defaultAttributeValues,{colorway:[1,1,1],ao:[1,1],field:[0.5,0]})
+  Object.assign(result.defaultAttributeValues,{colorway:[1,1,1],ao:[1,1],field:[0.5,0],aDiffWeight:[1]})
   result.forceSinglePass=true
   result.needsUpdate=true
   return result
+}
+export function wireMaterial(){
+  const fadeUniform={value:1}
+  const mat=new MeshBasicMaterial({wireframe:true,transparent:true,opacity:.33,color:0x112538,depthWrite:false,side:DoubleSide})
+  mat.userData.uDiffFade=fadeUniform
+  mat.customProgramCacheKey=()=>'isotopia-wire-diff-v1'
+  mat.onBeforeCompile=shader=>{
+    shader.uniforms.uDiffFade=fadeUniform
+    shader.vertexShader=shader.vertexShader
+      .replace('#include <common>','#include <common>\nattribute float aDiffWeight;\nvarying float vDiffWeight;')
+      .replace('#include <begin_vertex>','#include <begin_vertex>\nvDiffWeight = aDiffWeight;')
+    shader.fragmentShader=shader.fragmentShader
+      .replace('#include <common>','#include <common>\nuniform float uDiffFade;\nvarying float vDiffWeight;')
+      .replace('#include <opaque_fragment>','diffuseColor.a *= mix(1.0, uDiffFade, clamp(vDiffWeight, 0.0, 1.0));\nif (diffuseColor.a <= 0.002) discard;\n#include <opaque_fragment>')
+  }
+  return mat
 }
 export function recreate(old:ShaderMaterial|undefined,pipe=false){
   const next=material(pipe)
@@ -223,6 +246,7 @@ export function recreate(old:ShaderMaterial|undefined,pipe=false){
     next.polygonOffsetFactor=old.polygonOffsetFactor
     next.polygonOffsetUnits=old.polygonOffsetUnits
     next.visible=old.visible
+    if(old.uniforms?.uDiffFade)next.uniforms.uDiffFade.value=old.uniforms.uDiffFade.value
     old.dispose()
   }
   return next
@@ -240,7 +264,8 @@ export function apply(m:ShaderMaterial,look:Look,r:number){
  u.repeatRate.value=look.textureScale
  const a=look.light*Math.PI/180
  u.key.value.set(-Math.sin(a),Math.cos(a),.62).normalize()
- m.transparent=u.alpha.value<1
- m.depthWrite=!m.transparent
+ const diffActive=(u.uDiffFade?.value??1)<.999
+ m.transparent=u.alpha.value<1||diffActive
+ m.depthWrite=diffActive?true:u.alpha.value>=1
  m.uniformsNeedUpdate=true
 }

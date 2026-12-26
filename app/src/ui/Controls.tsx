@@ -3,6 +3,7 @@ import { ArrowLeftRight, Check, ChevronLeft, ChevronRight, Search, X } from 'luc
 import { knots, knotId, torus } from './data.ts'
 import { letter, type Braid, type Ribbon } from '../math/braid.ts'
 import { exponentFromSpeed, speedFromExponent } from '../view/particles.ts'
+import { MathFormula } from './MathFormula.tsx'
 
 export type T = (en: string, zh: string) => string
 
@@ -190,8 +191,8 @@ export function Library({ load, active, t }: { load: (s: string) => void; active
               <th scope="col">{t('Knot', '纽结')}</th>
               <th scope="col">{t('Alias', '别名')}</th>
               <th scope="col">{t('Braid', '辫词')}</th>
-              <th scope="col">g(K)</th>
-              <th scope="col">g(Σ)</th>
+              <th scope="col"><MathFormula tex="g(K)" /></th>
+              <th scope="col"><MathFormula tex="g(\Sigma)" /></th>
             </tr>
           </thead>
           <tbody>
@@ -214,7 +215,10 @@ export function Library({ load, active, t }: { load: (s: string) => void; active
       </div>
       <footer className="table-note">
         <code>{rows.length} / {knots.length}</code>
-        <span>{t('g(K) from knot table · g(Σ) from braid closure', 'g(K) 为表列结属 · g(Σ) 为闭辫曲面属')}</span>
+        <span>
+          <MathFormula tex="g(K)" /> {t('from knot table · ', '为表列结属 · ')}
+          <MathFormula tex="g(\Sigma)" /> {t('from braid closure', '为闭辫曲面属')}
+        </span>
       </footer>
     </>
   )
@@ -227,9 +231,9 @@ export function Torus({ load, t }: { load: (s: string) => void; t: T }) {
   return (
     <form onSubmit={e => { e.preventDefault(); try { load(torus(Number(p), Number(q))); fail('') } catch (err) { fail(String(err)) } }}>
       <div className="row">
-        <label>p<input type="number" required min="1" max="27" value={p} onChange={e => P(e.target.value)} /></label>
+        <label><MathFormula tex="p" /><input type="number" required min="1" max="27" value={p} onChange={e => P(e.target.value)} /></label>
         <Icon label={t('Swap', '交换')} onClick={() => { P(q); Q(p) }}><ArrowLeftRight /></Icon>
-        <label>q<input type="number" required min="-4096" max="4096" value={q} onChange={e => Q(e.target.value)} /></label>
+        <label><MathFormula tex="q" /><input type="number" required min="-4096" max="4096" value={q} onChange={e => Q(e.target.value)} /></label>
         <button type="submit" className="solid">{t('Build', '生成')}</button>
       </div>
       {error && <p role="alert">{error}</p>}

@@ -1,11 +1,13 @@
+import type { ReactNode } from 'react'
 import type { Braid } from '../math/braid.ts'
 import type { Invariants } from '../math/invariants.ts'
 import type { Built } from './jobs.ts'
 import { bandsearchRecord, entryOf, download } from './data.ts'
 import { Group, type T } from './Controls.tsx'
+import { bandWordToLatex, MathFormula, polyToLatex } from './MathFormula.tsx'
 import { Download } from 'lucide-react'
 
-function Info({ k, v }: { k: string; v: string | number }) {
+function Info({ k, v }: { k: ReactNode; v: ReactNode }) {
   return <div className="info"><dt>{k}</dt><dd>{v}</dd></div>
 }
 
@@ -17,7 +19,7 @@ export function MathPanel({ b, built, inv, t, change, reduced, problem, retry, f
   const positiveAny = !!b.generators?.length && b.generators.every(i => i > 0)
   const positive = knot && positiveAny
   const lower = knot && inv?.span != null ? inv.span / 2 : undefined
-  const bound = lower != null && g ? (lower === g.genus ? 'g(K) = ' + lower : lower + ' ≤ g(K) ≤ ' + g.genus) : null
+  const bound = lower != null && g ? (lower === g.genus ? `g(K) = ${lower}` : `${lower} \\le g(K) \\le ${g.genus}`) : null
   const a = inv?.coefficients
   // Next-to-top HFK rank via second Alexander coefficient applies strictly to single-component positive knots (k = 1).
   const floer = positive && a && a.length >= 3 && a.at(-1) === '1' ? String(-BigInt(a[a.length - 2])) : null
@@ -33,14 +35,21 @@ export function MathPanel({ b, built, inv, t, change, reduced, problem, retry, f
               <Info k={t('Disks / bands', '盘数 / 带数')} v={b.n + ' / ' + (alt?.bands.length ?? b.bands.length)} />
               <Info k={t('Connected pieces', '曲面连通分量')} v={g.parts} />
               <Info k={t('Boundary components', '边界分量')} v={b.count} />
-              <Info k={t('Euler characteristic χ', '欧拉示性数 χ')} v={g.chi} />
-              <Info k={t('Surface genus g(Σ)', '曲面总属 g(Σ)')} v={g.genus} />
-              {ref && <Info k={t('Table genus g(K)', '表列结属 g(K)')} v={ref.genus} />}
+              <Info k={<>{t('Euler characteristic', '欧拉示性数')} <MathFormula tex="\chi" /></>} v={g.chi} />
+              <Info k={<>{t('Surface genus', '曲面总属')} <MathFormula tex="g(\Sigma)" /></>} v={g.genus} />
+              {ref && <Info k={<>{t('Table genus', '表列结属')} <MathFormula tex="g(K)" /></>} v={ref.genus} />}
             </dl>
-            <div className="formula">2g(Σ) = 2 × {g.parts} − {b.count} − ({g.chi})</div>
+            <div className="formula">
+              <MathFormula tex={`2g(\\Sigma) = 2 \\times ${g.parts} - ${b.count} - (${g.chi})`} />
+            </div>
           </>
         )}
-        {bound && <p className="bound">{bound}<small>{t('Alexander span & surface', 'Alexander 跨度与当前曲面')}</small></p>}
+        {bound && (
+          <p className="bound">
+            <MathFormula tex={bound} />
+            <small>{t('Alexander span & surface', 'Alexander 跨度与当前曲面')}</small>
+          </p>
+        )}
         {b.generators && (
           <button type="button" className="solid full" onClick={change}>
             {reduced ? t('Restore braid surface', '还原逐字闭辫曲面') : t('Search for fewer bands', '搜索更少扭带的曲面')}
@@ -55,7 +64,9 @@ export function MathPanel({ b, built, inv, t, change, reduced, problem, retry, f
             {knot && g.genus !== lower && <p>{t('Heuristic search; does not certify minimal genus.', '启发式搜索，未证明属最小。')}</p>}
             <details>
               <summary>{t('Band word & moves', '带词与变换记录')}</summary>
-              <p className="mono">{alt.bands.map(x => (x.sign < 0 ? '−' : '') + 'a(' + x.i + ',' + x.j + ')').join(' ') || '1'}</p>
+              <p className="mono">
+                <MathFormula tex={bandWordToLatex(alt.bands)} />
+              </p>
               {record && (
                 <button
                   type="button"
@@ -77,7 +88,7 @@ export function MathPanel({ b, built, inv, t, change, reduced, problem, retry, f
         <>
           <Group title={t('Closure', '闭辫')}>
             <dl>
-              <Info k={t('Writhe', '扭数 w')} v={b.writhe!} />
+              <Info k={<>{t('Writhe', '扭数')} <MathFormula tex="w" /></>} v={b.writhe!} />
               <Info k={t('Permutation', '置换像')} v={b.permutation.join(' ')} />
               {ref && <Info k={t('Table DT', '表列 DT 码')} v={ref.dt.join(' ')} />}
               {homogeneousFibered && <Info k={t('Homogeneous braid', '齐次辫')} v={t('Fibered · visually prime', '纤维化 · 视觉素')} />}
@@ -106,8 +117,18 @@ export function MathPanel({ b, built, inv, t, change, reduced, problem, retry, f
                   <Info k={t('Alexander span', 'Alexander 跨度')} v={inv.span ?? '—'} />
                   {inv.computeMs !== undefined && <Info k={t('Compute time', '计算耗时')} v={inv.computeMs.toFixed(2) + ' ms'} />}
                 </dl>
-                <div className="polynomial">Δ(t) = {inv.alexander ?? '—'}</div>
-                <div className="polynomial">V(t) = {inv.jones ?? '—'}</div>
+                <div className="polynomial">
+                  <MathFormula
+                    tex={inv.alexander ? `\\Delta(t) = ${polyToLatex(inv.alexander)}` : '\\Delta(t) = \\text{—}'}
+                    fallback={inv.alexander ? `Δ(t) = ${inv.alexander}` : 'Δ(t) = —'}
+                  />
+                </div>
+                <div className="polynomial">
+                  <MathFormula
+                    tex={inv.jones ? `V(t) = ${polyToLatex(inv.jones)}` : 'V(t) = \\text{—}'}
+                    fallback={inv.jones ? `V(t) = ${inv.jones}` : 'V(t) = —'}
+                  />
+                </div>
                 {inv.reason && <p>{inv.reason}</p>}
               </>
             ) : (
@@ -118,34 +139,51 @@ export function MathPanel({ b, built, inv, t, change, reduced, problem, retry, f
             <Group title={t('Projection & fibration', '投影与纤维化')}>
               <dl>
                 {positive && !alt ? (
-                  <Info k={t('Band crossing number', '最小带交叉数')} v={'c(Σ) = ' + (2 * b.genus)} />
+                  <Info k={t('Band crossing number', '最小带交叉数')} v={<MathFormula tex={`c(\\Sigma) = ${2 * b.genus}`} />} />
                 ) : (
-                  <Info k={t('Band crossing bound', '带交叉数下界')} v={'c(Σ) ≥ ' + Math.max(g.genus, inv?.projectionLowerBound ?? 0)} />
+                  <Info k={t('Band crossing bound', '带交叉数下界')} v={<MathFormula tex={`c(\\Sigma) \\ge ${Math.max(g.genus, inv?.projectionLowerBound ?? 0)}`} />} />
                 )}
                 {floer && <Info k={t('Next-to-top HFK rank', '次顶层 HFK 秩')} v={floer} />}
                 {!knot && positiveAny && (
-                  <Info k={t('Maslov −1 HFK rank', 'Maslov −1 层 HFK 秩')} v={'p + ' + (b.count - 1)} />
+                  <Info
+                    k={<>Maslov <MathFormula tex="-1" /> {t('HFK rank', '层 HFK 秩')}</>}
+                    v={<MathFormula tex={`p + ${b.count - 1}`} />}
+                  />
                 )}
               </dl>
               <p className="cite">
                 {t(
-                  'Baader, Jörg & Villar (arXiv:2612.10656v1): Theorem 2 lower bound holds for all k ≥ 1; Corollary 1 gives c(Σ) = 2g for positive braid knots.',
-                  'Baader、Jörg 与 Villar (arXiv:2612.10656v1)：定理 2 对所有 k ≥ 1 成立；推论 1 给出正辫纽结 c(Σ) = 2g。',
+                  'Baader, Jörg & Villar (arXiv:2612.10656v1): Theorem 2 lower bound holds for all ',
+                  'Baader、Jörg 与 Villar (arXiv:2612.10656v1)：定理 2 对所有 ',
                 )}
+                <MathFormula tex="k \ge 1" />
+                {t(
+                  '; Corollary 1 gives ',
+                  ' 成立；推论 1 给出正辫纽结 ',
+                )}
+                <MathFormula tex="c(\Sigma) = 2g" />
+                {t(' for positive braid knots.', '。')}
               </p>
               {floer && (
                 <p className="cite">
                   {t(
-                    'Cheng & Hedden (arXiv:2504.13005v2) and Ito (arXiv:2005.13188): rank from second Alexander coefficient (k = 1 positive braid).',
-                    'Cheng–Hedden (arXiv:2504.13005v2) 与 Ito (arXiv:2005.13188)：单分量正辫次顶层 HFK 秩由 Alexander 次高项给出。',
+                    'Cheng & Hedden (arXiv:2504.13005v2) and Ito (arXiv:2005.13188): rank from second Alexander coefficient (',
+                    'Cheng–Hedden (arXiv:2504.13005v2) 与 Ito (arXiv:2005.13188)：单分量（',
                   )}
+                  <MathFormula tex="k = 1" />
+                  {t(' positive braid).', '）正辫次顶层 HFK 秩由 Alexander 次高项给出。')}
                 </p>
               )}
               {!knot && positiveAny && (
                 <p className="cite">
-                  {t(
-                    'Cheng (arXiv:2610.16539): fibered positive k-component link has rank p + k − 1 in Maslov grading −1 (p = prime connected-sum factors).',
-                    'Cheng (arXiv:2610.16539)：k 分量纤维化正链环在 Maslov −1 层的 HFK 秩为 p + k − 1（p 为素连通和因子数）。',
+                  {t('en', 'zh') === 'zh' ? (
+                    <>
+                      Cheng (arXiv:2610.16539)：<MathFormula tex="k" /> 分量纤维化正链环在 Maslov <MathFormula tex="-1" /> 层的 HFK 秩为 <MathFormula tex="p + k - 1" />（<MathFormula tex="p" /> 为素连通和因子数）。
+                    </>
+                  ) : (
+                    <>
+                      Cheng (arXiv:2610.16539): fibered positive <MathFormula tex="k" />-component link has rank <MathFormula tex="p + k - 1" /> in Maslov grading <MathFormula tex="-1" /> (<MathFormula tex="p" /> = prime connected-sum factors).
+                    </>
                   )}
                 </p>
               )}
